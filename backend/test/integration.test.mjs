@@ -1,0 +1,709 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import http from "node:http";
+import { test } from "node:test";
+import express from "express";
+import mongoose from "mongoose";
+import { createAuthRouter } from "../dist/auth.js";
+import { createWorkspaceRouter } from "../dist/workspace.js";
+import { backfillInventoryUnits } from "../dist/migrate-inventory-units.js";
+
+const uri = process.env.MONGODB_TEST_URI;
+const password = "Linkory test " + randomUUID();
+
+test("inventory and checkout transactions on a MongoDB replica set", {
+  skip: !uri && "Set MONGODB_TEST_URI to run real transaction tests",
+  timeout: 240_000,
+}, async (t) => {
+  const dbName = "linkory_integration_" + randomUUID().replaceAll("-", "").slice(0, 18);
+  await mongoose.connect(uri, { dbName, family: 4, serverSelectionTimeoutMS: 10_000 });
+  const db = mongoose.connection.db;
+  let server;
+  let ownsDatabase = false;
+  t.after(async () => {
+    try {
+      if (server) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      if (ownsDatabase) await db.dropDatabase();
+    }
+    finally { await mongoose.disconnect(); }
+  });
+  assert.equal(db.databaseName, dbName);
+  assert.deepEqual(await db.listCollections().toArray(), []);
+  ownsDatabase = true;
+  const app = express();
+  app.use(express.json());
+  const auth = await createAuthRouter(db);
+  app.use("/auth", auth.router);
+  app.use("/workspace", await createWorkspaceRouter(db, auth.requireAuth));
+  server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = "http://127.0.0.1:" + server.address().port;
+
+  function actor() {
+    let cookie = "";
+    const api = async (route, expected, method = "GET", body) => {
+      const response = await fetch(url + route, {
+        method, signal: AbortSignal.timeout(45_000),
+        headers: { cookie, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = await response.json().catch(() => undefined);
+      const nextCookie = response.headers.get("set-cookie");
+      if (nextCookie) cookie = nextCookie.split(";")[0];
+      if (expected !== undefined) assert.equal(response.status, expected, `${method} ${route} ${data?.code ?? ""} ${data?.message ?? ""}`);
+      return { status: response.status, data };
+    };
+    api.cookie = () => cookie;
+    return api;
+  }
+
+  async function register(name) {
+    const api = actor();
+    const { data } = await api("/auth/register", 201, "POST", {
+      ownerName: name, email: `${name}@example.test`, password, shopName: name,
+      businessName: name, shopType: "Grocery & general retail",
+    });
+    return { api, shopCode: data.shop.shopCode, shopId: new mongoose.Types.ObjectId(data.shop.id) };
+  }
+
+  async function worker(owner, workerId, permissions, assignedLocationIds) {
+    const { data: invite } = await owner.api("/workspace/team", 201, "POST", {
+      fullName: workerId, workerId, preset: "cashier", permissions, assignedLocationIds,
+    });
+    const api = actor();
+    const input = { mode: "worker", shopCode: owner.shopCode, workerId, password: invite.temporaryPassword };
+    await api("/auth/login", 200, "POST", input);
+    await api("/workspace", 403);
+    await api("/auth/change-first-password", 200, "POST", { currentPassword: invite.temporaryPassword, newPassword: password });
+    return { api, id: new mongoose.Types.ObjectId(invite.worker.id) };
+  }
+
+  const owner = await register("owner");
+  const outsider = await register("outsider");
+  const cashier = await worker(owner, "CASH", { pos: true, returns: true });
+  const inventory = await worker(owner, "STOCK", { receiveStock: true, adjustStock: true });
+  const shop = { shopId: owner.shopId };
+  const { data: workspace } = await owner.api("/workspace", 200);
+  const locationId = workspace.locations[0].id;
+  const balances = db.collection("inventoryBalances");
+  const movements = db.collection("inventoryMovements");
+  const id = (value) => new mongoose.Types.ObjectId(value);
+  const stockKey = (skuId) => ({ ...shop, locationId: id(locationId), skuId: id(skuId) });
+  const quantityInDb = async (skuId) => (await balances.findOne(stockKey(skuId))).quantityMilli;
+  const { data: catalog } = await owner.api("/workspace/products", 201, "POST", {
+    name: "Test products", category: "Test", unit: "piece", hasVariants: true,
+    skus: [
+      { variantLabel: "Standard", skuCode: "STANDARD", sellingPriceMinor: 101, costPriceMinor: 50, hsn: "0012" },
+      { variantLabel: "Other", skuCode: "OTHER", sellingPriceMinor: 10000, taxRateBps: 1200 },
+    ],
+  });
+  const [skuId, otherSkuId] = catalog.skus.map((sku) => sku._id);
+  const { data: { supplier } } = await owner.api("/workspace/suppliers", 201, "POST", { name: "Supplier" });
+
+  await t.test("legacy stock reads and the idempotent backfill", async () => {
+    await balances.insertOne({ ...stockKey(skuId), quantity: 1.001, updatedAt: new Date() });
+    await balances.insertOne({ ...stockKey(otherSkuId), quantity: 1.234, updatedAt: new Date() });
+    const supplierId = id(supplier._id);
+    await db.collection("stockReceipts").insertOne({
+      ...shop, locationId: id(locationId), receiptNumber: "LEGACY", supplierId, supplierName: supplier.name,
+      receivedAt: new Date(0), createdAt: new Date(0), totalQuantity: 0.33, items: [{ skuId: id(skuId), quantity: 0.33 }],
+    });
+    await movements.insertOne({ ...stockKey(skuId), productId: id(catalog.product._id), type: "opening_stock", quantityDelta: 1.001, balanceAfter: 1.001 });
+    const { data: before } = await owner.api("/workspace/stock", 200);
+    assert.equal(before.stock.find((sku) => sku._id === skuId).quantity, 1.001);
+    assert.deepEqual(await backfillInventoryUnits(db, false), { inventoryBalances: 2, inventoryMovements: 1, stockReceipts: 1 });
+    assert.deepEqual(await backfillInventoryUnits(db, true), { inventoryBalances: 2, inventoryMovements: 1, stockReceipts: 1 });
+    assert.deepEqual(await backfillInventoryUnits(db, true), { inventoryBalances: 0, inventoryMovements: 0, stockReceipts: 0 });
+    assert.equal(await quantityInDb(skuId), 1001);
+    assert.equal((await movements.findOne({ ...stockKey(skuId), type: "opening_stock" })).quantityDeltaMilli, 1001);
+    const migrated = await db.collection("stockReceipts").findOne({ ...shop, receiptNumber: "LEGACY" });
+    assert.equal(migrated.items[0].quantityMilli, 330);
+    assert.equal(migrated.totalQuantityMilli, 330);
+    assert.equal(migrated.items[0].quantity, undefined);
+    // This historical record only exists to exercise the migration.
+    await movements.deleteOne({ ...stockKey(skuId), type: "opening_stock" });
+  });
+
+  let sale;
+  const items = [{ skuId, quantity: 1.001 }];
+  async function checkout(api, sourceItems = items) {
+    const { data: quote } = await api("/workspace/sales/quote", 200, "POST", { locationId, items: sourceItems });
+    return { locationId, items: sourceItems, quoteId: quote.quoteId, requestId: randomUUID(), paymentMethod: "cash" };
+  }
+
+  await t.test("concurrent checkouts cannot oversell and request replay is idempotent", async () => {
+    const cart = await checkout(cashier.api);
+    const results = await Promise.all([
+      cashier.api("/workspace/sales", undefined, "POST", cart),
+      cashier.api("/workspace/sales", undefined, "POST", { ...cart, requestId: randomUUID() }),
+    ]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
+    sale = results.find((result) => result.status === 201).data;
+    const winner = results[0].status === 201 ? cart.requestId : (await db.collection("sales").findOne({ _id: id(sale._id) })).requestId;
+    const replay = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
+    assert.equal(replay.data._id, sale._id);
+    assert.equal(await quantityInDb(skuId), 0);
+    assert.equal(await movements.countDocuments({ ...shop, type: "sale" }), 1);
+    assert.equal(await db.collection("sales").countDocuments(shop), 1);
+  });
+
+  await t.test("sellable and damaged fractional returns preserve the original amount and leave a ledger", async () => {
+    const url = `/workspace/sales/${sale._id}/returns`;
+    const damaged = { requestId: randomUUID(), items: [{ skuId, quantity: 0.333, condition: "damaged", reason: "Broken" }] };
+    const sellable = { requestId: randomUUID(), items: [{ skuId, quantity: 0.668, condition: "sellable", reason: "Returned" }] };
+    await cashier.api(url, 201, "POST", damaged);
+    await cashier.api(url, 200, "POST", damaged);
+    const { data: refund } = await cashier.api(url, 201, "POST", sellable);
+    assert.equal(refund.refundedMinor, sale.totalMinor);
+    assert.equal(await quantityInDb(skuId), 668);
+    const damage = await movements.findOne({ ...shop, type: "damaged_return" });
+    assert.equal(damage.quantityDeltaMilli, 0);
+    assert.equal(damage.balanceAfterMilli, 0);
+    assert.equal(damage.damagedQuantityMilli, 333);
+    const ledger = await cashier.api("/workspace/movements?type=damaged_return", 200);
+    assert.equal(ledger.data.movements[0].damagedQuantity, 0.333);
+  });
+
+  await t.test("stock adjustments enforce grants, apply once and reject underflow", async () => {
+    const url = "/workspace/stock/adjustments";
+    const body = { skuId, locationId, quantity: "0.005", direction: "increase", reason: "Count correction", requestId: randomUUID() };
+    await cashier.api(url, 403, "POST", body);
+    await outsider.api(url, 404, "POST", body);
+    const results = await Promise.all([inventory.api(url, undefined, "POST", body), inventory.api(url, undefined, "POST", body)]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 201]);
+    await inventory.api(url, 409, "POST", { ...body, quantity: 1 });
+    await inventory.api(url, 409, "POST", { ...body, requestId: randomUUID(), direction: "decrease", quantity: 1 });
+    assert.equal(await quantityInDb(skuId), 673);
+    assert.equal(await movements.countDocuments({ ...shop, type: "adjustment" }), 1);
+    assert.equal(await db.collection("auditEvents").countDocuments({ ...shop, action: "stock_adjusted" }), 1);
+  });
+
+  await t.test("multi-line receipt rolls back all writes when a later balance cannot be updated", async () => {
+    const receiptItems = [{ skuId, quantity: 0.127 }, { skuId: otherSkuId, quantity: 0.001 }];
+    const receipt = { locationId, supplierId: supplier._id, items: receiptItems };
+    await balances.updateOne(stockKey(otherSkuId), { $set: { quantityMilli: Number.MAX_SAFE_INTEGER } });
+    await inventory.api("/workspace/receipts", 422, "POST", receipt);
+    assert.equal(await quantityInDb(skuId), 673);
+    assert.equal(await movements.countDocuments({ ...shop, type: "receipt" }), 0);
+    assert.equal(await db.collection("stockReceipts").countDocuments(shop), 1);
+    assert.equal(await db.collection("auditEvents").countDocuments({ ...shop, action: "stock_received" }), 0);
+    await balances.updateOne(stockKey(otherSkuId), { $set: { quantityMilli: 1234 } });
+    const { data } = await inventory.api("/workspace/receipts", 201, "POST", receipt);
+    assert.equal(data.receipt.totalQuantity, 0.128);
+    assert.equal(await quantityInDb(skuId), 800);
+    const stored = await db.collection("stockReceipts").findOne({ _id: id(data.receipt._id) });
+    assert.equal(stored.items[0].quantityMilli, 127);
+    assert.equal(stored.totalQuantityMilli, 128);
+    assert.equal(stored.totalQuantity, undefined);
+    const [types] = await db.collection("stockReceipts").aggregate([
+      { $match: { _id: stored._id } },
+      { $project: { total: { $type: "$totalQuantityMilli" }, line: { $type: { $first: "$items.quantityMilli" } } } },
+    ]).toArray();
+    assert.equal(types.total, "long");
+    assert.equal(types.line, "long");
+    const [balanceType] = await balances.aggregate([
+      { $match: stockKey(skuId) }, { $project: { type: { $type: "$quantityMilli" } } },
+    ]).toArray();
+    assert.equal(balanceType.type, "long");
+  });
+
+  await t.test("mixed tax preserves the effective rates and invoice snapshot", async () => {
+    const url = "/workspace/settings/checkout";
+    const mixed = [{ skuId, quantity: 0.5 }, { skuId: otherSkuId, quantity: 1 }];
+    await owner.api(url, 204, "PATCH", { taxRateBps: 500, taxMode: "exclusive" });
+    const { data } = await owner.api("/workspace/sales/quote", 200, "POST", { locationId, items: mixed });
+    assert.equal(data.subtotalMinor, 10051);
+    assert.deepEqual(data.taxByRate, [{ taxRateBps: 500, taxMinor: 3 }, { taxRateBps: 1200, taxMinor: 1200 }]);
+    assert.equal(data.totalMinor, 11254);
+    assert.equal(data.items.find((item) => item.skuId === skuId).hsn, "0012");
+    const { data: ownerSale } = await owner.api("/workspace/sales", 201, "POST", { locationId, items: mixed, quoteId: data.quoteId, requestId: randomUUID(), paymentMethod: "upi" });
+    await owner.api(url, 204, "PATCH", { taxRateBps: 1800, taxMode: "inclusive" });
+    const { data: history } = await owner.api(`/workspace/sales/${ownerSale._id}`, 200);
+    assert.deepEqual(history.taxByRate, data.taxByRate);
+    await cashier.api(`/workspace/sales/${ownerSale._id}`, 403);
+    await outsider.api(`/workspace/sales/${ownerSale._id}`, 404);
+  });
+
+  await t.test("keyset pages preserve filters, timestamp ties and tenant isolation", async () => {
+    const fresh = await owner.api("/workspace/products", 201, "POST", {
+      name: "Another", category: "Test", unit: "piece", skus: [{ skuCode: "FIRST", sellingPriceMinor: 100 }],
+    });
+    assert.ok(fresh.data);
+    await owner.api("/workspace/suppliers", 201, "POST", { name: "Second supplier" });
+    await db.collection("sales").updateMany(shop, { $set: { createdAt: new Date() } });
+    for (const [path, key] of [
+      ["products", "products"], ["stock", "stock"], ["skus/search", "skus"], ["receipts", "receipts"],
+      ["movements", "movements"], ["activity", "events"], ["suppliers", "suppliers"], ["sales", "sales"],
+    ]) {
+      const route = `/workspace/${path}?pageSize=1`;
+      const { data: first } = await owner.api(route, 200);
+      assert.ok(first.nextCursor, path);
+      const { data: next } = await owner.api(`${route}&cursor=${first.nextCursor}`, 200);
+      const identifier = (row) => row.id ?? row._id;
+      assert.notEqual(identifier(first[key][0]), identifier(next[key][0]), path);
+    }
+    const results = await owner.api("/workspace/sales?pageSize=1", 200);
+    const { data: empty } = await outsider.api(`/workspace/sales?pageSize=1&cursor=${results.data.nextCursor}`, 200);
+    assert.deepEqual(empty.sales, []);
+    await owner.api("/workspace/stock?cursor=invalid", 422);
+  });
+
+  await t.test("workers cannot read owner-only records, costs or other shops", async () => {
+    await cashier.api("/workspace/activity", 403);
+    await cashier.api("/workspace/team", 403);
+    await cashier.api("/workspace/settings", 403);
+    await cashier.api("/workspace/receipts", 403);
+    assert.equal((await cashier.api(`/workspace/sales/${sale._id}`, 200)).data.items[0].costPriceMinor, undefined);
+    const { data } = await outsider.api("/workspace/products", 200);
+    assert.deepEqual(data.products, []);
+    await owner.api(`/workspace/team/${cashier.id}/status`, 204, "PATCH", { isActive: false, confirmed: true });
+    await cashier.api("/workspace/sales", 401);
+    assert.equal(await db.collection("sessions").countDocuments({ membershipId: cashier.id }), 0);
+    assert.ok(await db.collection("sales").findOne({ _id: id(sale._id) }));
+  });
+
+  await t.test("password reset revokes all worker sessions and increments the credential version", async () => {
+    const sessions = db.collection("sessions");
+    const membership = await db.collection("memberships").findOne({ _id: inventory.id });
+    const users = db.collection("users");
+    const version = (await users.findOne({ _id: membership.userId })).credentialVersion;
+    const route = `/workspace/team/${inventory.id}/reset-password`;
+    const workerLogin = { mode: "worker", shopCode: owner.shopCode, workerId: "STOCK", password };
+    const second = actor();
+    await second("/auth/login", 200, "POST", workerLogin);
+    assert.equal(await sessions.countDocuments({ userId: membership.userId }), 2);
+    await inventory.api(route, 403, "POST", {});
+    await outsider.api(route, 404, "POST", {});
+    const { data: reset } = await owner.api(route, 200, "POST", {});
+    assert.equal(reset.worker.isActive, true);
+    assert.equal((await users.findOne({ _id: membership.userId })).credentialVersion, version + 1);
+    assert.equal(await sessions.countDocuments({ userId: membership.userId }), 0);
+    await inventory.api("/workspace/stock", 401);
+    await second("/auth/me", 401);
+    await second("/auth/login", 401, "POST", workerLogin);
+    const { data: next } = await inventory.api("/auth/login", 200, "POST", { ...workerLogin, password: reset.temporaryPassword });
+    assert.equal(next.type, "first_password");
+    await inventory.api("/workspace/stock", 403);
+    await inventory.api("/auth/change-first-password", 200, "POST", { currentPassword: reset.temporaryPassword, newPassword: password });
+    await inventory.api("/workspace/stock", 200);
+  });
+
+  await t.test("branches preserve the original shop and transfers post each side exactly once", async () => {
+    const originalBalance = await quantityInDb(skuId);
+    const originalSales = await db.collection("sales").countDocuments({ ...shop, locationId: id(locationId) });
+    await inventory.api("/workspace/locations", 403, "POST", { name: "North branch" });
+    const { data: branch } = await owner.api("/workspace/locations", 201, "POST", { name: " North branch " });
+    assert.equal(branch.name, "North branch");
+    assert.equal(branch.isMain, false);
+    await owner.api("/workspace/locations", 409, "POST", { name: "north branch" });
+    const { data: overview } = await owner.api("/workspace", 200);
+    assert.equal(overview.locations.length, 2);
+    assert.equal(overview.locations.find(({ isMain }) => isMain).id, locationId);
+    assert.equal(await quantityInDb(skuId), originalBalance);
+    assert.equal(await db.collection("sales").countDocuments({ ...shop, locationId: id(locationId) }), originalSales);
+
+    const destinationStock = async () => {
+      const { data } = await owner.api("/workspace/stock?locationId=" + branch.id, 200);
+      return data.stock.find(({ _id }) => _id === skuId).quantity;
+    };
+    assert.equal(await destinationStock(), 0);
+    await inventory.api("/workspace/stock?locationId=" + branch.id, 403);
+    await inventory.api("/workspace/transfers?locationId=" + branch.id, 403);
+    const receiver = await worker(owner, "NORTH", { receiveStock: true }, [branch.id]);
+    await receiver.api("/workspace/stock?locationId=" + locationId, 403);
+    const { data: visible } = await receiver.api("/workspace", 200);
+    assert.deepEqual(visible.locations.map(({ id }) => id), [branch.id]);
+
+    const count = { locationId, skuId, countedQuantity: 2.5, reason: "Shelf count", requestId: randomUUID() };
+    await receiver.api("/workspace/stock/adjustments", 403, "POST", count);
+    await owner.api("/workspace/stock/adjustments", 201, "POST", count);
+    await owner.api("/workspace/stock/adjustments", 200, "POST", count);
+    const countFilter = "/workspace/movements?type=adjustment&locationId=" + locationId;
+    const { data: countHistory } = await owner.api(countFilter, 200);
+    assert.equal(countHistory.movements.find(({ note }) => note === count.reason).countedQuantity, 2.5);
+
+    const payload = {
+      sourceLocationId: locationId, destinationLocationId: branch.id, requestId: randomUUID(),
+      items: [{ skuId, quantityMilli: 1250 }],
+    };
+    await inventory.api("/workspace/transfers", 403, "POST", payload);
+    const { data: draft } = await owner.api("/workspace/transfers", 201, "POST", payload);
+    const { data: replay } = await owner.api("/workspace/transfers", 200, "POST", payload);
+    assert.equal(replay._id, draft._id);
+    assert.equal(draft.status, "draft");
+    const path = "/workspace/transfers/" + draft._id;
+    await receiver.api(path + "/dispatch", 403, "POST", { requestId: randomUUID() });
+    await owner.api(path + "/receive", 409, "POST", { requestId: randomUUID() });
+    assert.equal(await quantityInDb(skuId), 2500);
+    assert.equal(await destinationStock(), 0);
+
+    const dispatchRequest = { requestId: randomUUID() };
+    const dispatches = await Promise.all([
+      inventory.api(path + "/dispatch", undefined, "POST", dispatchRequest),
+      inventory.api(path + "/dispatch", undefined, "POST", dispatchRequest),
+    ]);
+    assert.deepEqual(dispatches.map(({ status }) => status).sort(), [200, 409]);
+    assert.equal(await quantityInDb(skuId), 1250);
+    assert.equal(await destinationStock(), 0);
+    await inventory.api(path + "/receive", 403, "POST", { requestId: randomUUID() });
+    const receiveRequest = { requestId: randomUUID() };
+    assert.equal((await receiver.api(path + "/receive", 200, "POST", receiveRequest)).data.status, "received");
+    await receiver.api(path + "/receive", 409, "POST", receiveRequest);
+    assert.equal(await quantityInDb(skuId), 1250);
+    assert.equal(await destinationStock(), 1.25);
+
+    const detail = (await owner.api(path, 200)).data;
+    assert.deepEqual(detail.movements.map(({ type, quantityDelta }) => [type, quantityDelta]),
+      [["transfer_out", -1.25], ["transfer_in", 1.25]]);
+    assert.deepEqual((await inventory.api(path, 200)).data.movements.map(({ type }) => type), ["transfer_out"]);
+    assert.deepEqual((await receiver.api(path, 200)).data.movements.map(({ type }) => type), ["transfer_in"]);
+    await outsider.api(path, 404);
+
+    const { data: tooLarge } = await owner.api("/workspace/transfers", 201, "POST", {
+      ...payload, requestId: randomUUID(), items: [{ skuId, quantityMilli: 1251 }],
+    });
+    const tooLargePath = "/workspace/transfers/" + tooLarge._id;
+    assert.equal((await owner.api(tooLargePath + "/dispatch", 409, "POST", {})).data.code, "INSUFFICIENT_STOCK");
+    const failed = (await owner.api(tooLargePath, 200)).data;
+    assert.equal(failed.transfer.status, "draft");
+    assert.deepEqual(failed.movements, []);
+    assert.equal(await quantityInDb(skuId), 1250);
+
+    const { data: east } = await owner.api("/workspace/locations", 201, "POST", { name: "East branch" });
+    const { data: outsideAssignment } = await owner.api("/workspace/transfers", 201, "POST", {
+      ...payload, requestId: randomUUID(), sourceLocationId: branch.id, destinationLocationId: east.id,
+    });
+    const otherPath = "/workspace/transfers/" + outsideAssignment._id;
+    await inventory.api(otherPath, 403);
+    await inventory.api(otherPath + "/dispatch", 403, "POST", {});
+    await inventory.api(otherPath + "/receive", 403, "POST", {});
+    const list = (await inventory.api("/workspace/transfers", 200)).data.transfers;
+    assert.deepEqual(new Set(list.map(({ _id }) => _id)), new Set([draft._id, tooLarge._id]));
+
+    const zeroCount = { ...count, countedQuantity: 0, requestId: randomUUID() };
+    const { data: posted } = await owner.api("/workspace/stock/adjustments", 201, "POST", zeroCount);
+    assert.equal(posted.quantityDelta, -1.25);
+    assert.equal(posted.balanceAfter, 0);
+
+    const countRequest = {
+      locationId, note: "Quarterly shelf count", requestId: randomUUID(),
+      items: [{ skuId, countedQuantity: 3 }],
+    };
+    await receiver.api("/workspace/stock/counts", 403, "POST", countRequest);
+    const { data: createdCount } = await inventory.api("/workspace/stock/counts", 201, "POST", countRequest);
+    const { count: draftCount } = createdCount;
+    assert.equal(draftCount.status, "draft");
+    assert.match(draftCount.countNumber, /^CNT-\d{3}$/);
+    assert.deepEqual(draftCount.items.map(({ expectedQuantity, countedQuantity, variance }) =>
+      [expectedQuantity, countedQuantity, variance]), [[0, 3, 3]]);
+    const replayedCount = (await inventory.api("/workspace/stock/counts", 200, "POST", countRequest)).data.count;
+    assert.equal(replayedCount._id, draftCount._id);
+    const countPath = "/workspace/stock/counts/" + draftCount._id;
+    const branchCounter = await worker(owner, "BRANCHCOUNT", { adjustStock: true }, [branch.id]);
+    await branchCounter.api("/workspace/stock/counts?locationId=" + locationId, 403);
+    assert.equal((await branchCounter.api("/workspace/stock/counts", 200)).data.counts.length, 0);
+    await branchCounter.api(countPath, 403);
+    const listed = (await inventory.api("/workspace/stock/counts?locationId=" + locationId + "&status=draft", 200)).data.counts;
+    assert.equal(listed.some(({ _id }) => _id === draftCount._id), true);
+    assert.equal((await inventory.api(countPath, 200)).data.count.items[0].countedQuantity, 3);
+
+    const postedCount = (await inventory.api(countPath + "/post", 200, "POST", { requestId: randomUUID() })).data.count;
+    assert.equal(postedCount.status, "posted");
+    assert.ok(postedCount.postedAt);
+    assert.equal(await quantityInDb(skuId), 3000);
+    assert.equal((await inventory.api(countPath + "/post", 200, "POST", {})).data.count.status, "posted");
+    assert.equal(await quantityInDb(skuId), 3000);
+    const countMovements = (await owner.api("/workspace/movements?type=adjustment&locationId=" + locationId, 200)).data.movements;
+    const countMovement = countMovements.find(({ sourceRef }) => sourceRef === draftCount.countNumber);
+    assert.equal(countMovement.sourceType, "physicalCount");
+    assert.equal(countMovement.countedQuantity, 3);
+    assert.equal(countMovement.quantityDelta, 3);
+
+    const staleCount = (await inventory.api("/workspace/stock/counts", 201, "POST", {
+      locationId, requestId: randomUUID(), items: [{ skuId, countedQuantity: 2 }],
+    })).data.count;
+    await owner.api("/workspace/stock/adjustments", 201, "POST", {
+      locationId, skuId, quantity: 1, direction: "increase", reason: "Stock arrived", requestId: randomUUID(),
+    });
+    const stale = await inventory.api("/workspace/stock/counts/" + staleCount._id + "/post", 409, "POST", {});
+    assert.equal(stale.data.code, "COUNT_STALE");
+    assert.equal((await inventory.api("/workspace/stock/counts/" + staleCount._id, 200)).data.count.status, "draft");
+    assert.equal(await quantityInDb(skuId), 4000);
+  });
+
+  await t.test("assigned worker locations are enforced on direct reads, search and adjustment", async () => {
+    const unassigned = new mongoose.Types.ObjectId();
+    await db.collection("locations").insertOne({ _id: unassigned, ...shop, name: "Other store", isMain: false });
+    const query = `locationId=${unassigned}`;
+    for (const route of ["stock", "movements", "receipts", "search", "notifications", "products",
+      `products/${catalog.product._id}`, "skus/search", `suppliers/${supplier._id}`]) {
+      await inventory.api(`/workspace/${route}?${query}`, 403);
+    }
+    await inventory.api("/workspace/stock/adjustments", 403, "POST", {
+      locationId: unassigned.toHexString(), skuId, quantity: 1, direction: "increase", reason: "Test", requestId: randomUUID(),
+    });
+    const { data: workspace } = await inventory.api("/workspace", 200);
+    assert.deepEqual(workspace.locations.map(({ id }) => id), [locationId]);
+    const { data: header } = await inventory.api("/workspace/search?q=INV", 200);
+    assert.deepEqual(header.sales, []);
+    await inventory.api("/workspace/reports", 403);
+  });
+
+  await t.test("owner reports, CSV export, reconciliation, and alerts", async () => {
+    const reportDay = new Date("2024-03-05T06:00:00.000Z");
+    const workerDay = new Date("2024-03-06T06:00:00.000Z");
+    await owner.api("/workspace/settings/checkout", 204, "PATCH", { taxRateBps: 0, taxMode: "exclusive" });
+
+    const { data: reportCatalog } = await owner.api("/workspace/products", 201, "POST", {
+      name: "Report item", category: "Reports", unit: "piece", hasVariants: true,
+      skus: [
+        { variantLabel: "Costed", skuCode: "REPORT-COST", sellingPriceMinor: 10000, costPriceMinor: 4000 },
+        { variantLabel: "Uncosted", skuCode: "REPORT-NOCOST", sellingPriceMinor: 5000 },
+      ],
+    });
+    const reportSkuId = reportCatalog.skus.find((sku) => sku.skuCode === "REPORT-COST")._id;
+    const noCostSkuId = reportCatalog.skus.find((sku) => sku.skuCode === "REPORT-NOCOST")._id;
+    for (const skuId of [reportSkuId, noCostSkuId]) {
+      await owner.api("/workspace/stock/opening", 201, "POST", { skuId, locationId, quantity: 10 });
+    }
+
+    async function sell(api, sourceItems, extra = {}) {
+      const body = { locationId, items: sourceItems, ...extra };
+      const { data: quote } = await api("/workspace/sales/quote", 200, "POST", body);
+      return (await api("/workspace/sales", 201, "POST", {
+        ...body, quoteId: quote.quoteId, requestId: randomUUID(), paymentMethod: "cash",
+      })).data;
+    }
+
+    const costSale = await sell(owner.api, [{ skuId: reportSkuId, quantity: 2 }], { discountMinor: 1000 });
+    const noCostSale = await sell(owner.api, [{ skuId: noCostSkuId, quantity: 1 }]);
+    assert.equal(costSale.totalMinor, 19000);
+    assert.equal(noCostSale.totalMinor, 5000);
+    const refund = await owner.api(`/workspace/sales/${costSale._id}/returns`, 201, "POST", {
+      requestId: randomUUID(), items: [{ skuId: reportSkuId, quantity: 1, condition: "sellable", reason: "Report return" }],
+    });
+    assert.equal(refund.data.refundedMinor, 9500);
+    assert.equal(refund.data.returns[0].refundTotalMinor, 9500);
+    await db.collection("sales").updateMany(
+      { _id: { $in: [id(costSale._id), id(noCostSale._id)] } }, { $set: { createdAt: reportDay } },
+    );
+
+    const reportPath = `/workspace/reports?from=2024-03-05&to=2024-03-05&locationId=${locationId}`;
+    const { data: report } = await owner.api(reportPath, 200);
+    assert.deepEqual(report.period, { from: "2024-03-05", to: "2024-03-05", timeZone: "Asia/Kolkata" });
+    assert.equal(report.totals.invoices, 2);
+    assert.equal(report.totals.netSalesMinor, 24000);
+    assert.equal(report.totals.grossSalesMinor, 25000);
+    assert.equal(report.totals.discountMinor, 1000);
+    assert.equal(report.totals.taxMinor, 0);
+    assert.equal(report.totals.refundedMinor, 9500);
+    assert.equal(report.totals.costOfGoodsMinor, 8000);
+    assert.equal(report.totals.grossMarginMinor, 16000);
+    assert.equal(report.totals.averageSaleMinor, 12000);
+    assert.equal(report.totals.hasCostData, true);
+    assert.deepEqual(report.salesByDay, [{
+      date: "2024-03-05", invoices: 2, netSalesMinor: 24000, refundedMinor: 9500, grossMarginMinor: 16000,
+    }]);
+    assert.equal(report.popularProducts[0].skuCode, "REPORT-COST");
+    assert.equal(report.popularProducts[0].unitsSold, 2);
+    assert.equal(report.popularProducts[0].revenueMinor, 19000);
+
+    const csv = await fetch(url + reportPath + "&format=csv", { headers: { cookie: owner.api.cookie() } });
+    assert.equal(csv.status, 200);
+    assert.match(csv.headers.get("content-type"), /^text\/csv/);
+    assert.equal(
+      csv.headers.get("content-disposition"),
+      'attachment; filename="linkory-sales-report-20240305-to-20240305.csv"',
+    );
+    const [csvHeader, ...csvRows] = (await csv.text()).split("\r\n");
+    assert.equal(csvHeader, "date,invoice_number,location,customer_name,payment_method,subtotal_minor,discount_minor,tax_minor,total_minor,cost_minor,margin_minor,return_status");
+    assert.equal(csvRows.length, 2);
+    assert.ok(csvRows.every((row) => row.startsWith("2024-03-05,INV-")));
+    assert.ok(csvRows.some((row) => row.endsWith(",partial")));
+    assert.ok(csvRows.some((row) => row.endsWith(",none")));
+
+    const reporter = await worker(owner, "REPORTS", { pos: true, viewReports: true }, [locationId]);
+    const workerSale = await sell(reporter.api, [{ skuId: reportSkuId, quantity: 1 }]);
+    await db.collection("sales").updateOne({ _id: id(workerSale._id) }, { $set: { createdAt: workerDay } });
+
+    const { data: workerReport } = await reporter.api(
+      `/workspace/reports?from=2024-03-06&to=2024-03-06&locationId=${locationId}`, 200,
+    );
+    assert.equal(workerReport.totals.invoices, 1);
+    assert.equal(workerReport.totals.netSalesMinor, 10000);
+    assert.equal(workerReport.totals.costOfGoodsMinor, null);
+    assert.equal(workerReport.totals.grossMarginMinor, null);
+    assert.equal(workerReport.totals.hasCostData, false);
+    const { data: otherDay } = await reporter.api(
+      `/workspace/reports?from=2024-03-05&to=2024-03-05&locationId=${locationId}`, 200,
+    );
+    assert.equal(otherDay.totals.invoices, 0, "workers only see their own sales");
+    const { data: reportWorkspace } = await owner.api("/workspace", 200);
+    const branch = reportWorkspace.locations.find(({ name }) => name === "North branch");
+    assert.ok(branch);
+    await reporter.api(`/workspace/reports?from=2024-03-05&to=2024-03-05&locationId=${branch.id}`, 403);
+    await inventory.api(reportPath, 403);
+
+    const { data: reconciliation } = await owner.api(
+      `/workspace/reconciliation?locationId=${locationId}&skuId=${reportSkuId}`, 200,
+    );
+    const entry = reconciliation.skus.find(({ skuId }) => skuId === reportSkuId);
+    assert.ok(entry);
+    assert.equal(entry.expectedQuantity, 8);
+    assert.equal(entry.currentQuantity, 8);
+    assert.equal(entry.variance, 0);
+    assert.equal(entry.movements.reduce((sum, movement) => sum + movement.quantityDelta, 0), 8);
+    assert.ok(entry.movements.some(({ type }) => type === "opening_stock"));
+    assert.ok(entry.movements.some(({ type }) => type === "sale"));
+    assert.ok(entry.movements.some(({ type }) => type === "return"));
+
+    const { data: createdCount } = await owner.api("/workspace/stock/counts", 201, "POST", {
+      locationId, requestId: randomUUID(), items: [{ skuId: reportSkuId, countedQuantity: 8 }],
+    });
+    await owner.api(`/workspace/stock/counts/${createdCount.count._id}/post`, 200, "POST", { requestId: randomUUID() });
+    const { data: counted } = await owner.api(
+      `/workspace/reconciliation?locationId=${locationId}&skuId=${reportSkuId}`, 200,
+    );
+    const countedEntry = counted.skus.find(({ skuId }) => skuId === reportSkuId);
+    assert.equal(countedEntry.countedQuantity, 8);
+    assert.equal(countedEntry.countVariance, 0);
+    assert.equal(countedEntry.countNumber, createdCount.count.countNumber);
+
+    const transfer = await owner.api("/workspace/transfers", 201, "POST", {
+      sourceLocationId: locationId, destinationLocationId: branch.id, requestId: randomUUID(),
+      items: [{ skuId: reportSkuId, quantityMilli: 500 }],
+    });
+    await owner.api(`/workspace/transfers/${transfer.data._id}/dispatch`, 200, "POST", { requestId: randomUUID() });
+    const { data: alerts } = await owner.api(
+      `/workspace/notifications?includeTransfers=true&locationId=${branch.id}`, 200,
+    );
+    const transferAlert = alerts.alerts.find((alert) => alert.type === "transfer_awaiting_receipt");
+    assert.ok(transferAlert, "dispatched transfers await receipt");
+    assert.equal(transferAlert.transferId, transfer.data._id);
+    assert.equal(transferAlert.units, 0.5);
+    assert.equal(transferAlert.destinationLocationName, branch.name);
+    assert.equal(alerts.transferCount, 1);
+    const { data: withoutTransfers } = await owner.api(`/workspace/notifications?locationId=${branch.id}`, 200);
+    assert.equal(withoutTransfers.alerts.some((alert) => alert.type === "transfer_awaiting_receipt"), false);
+  });
+
+  await t.test("AI insights are scoped, cached, and fail safely", async () => {
+    const aiDay = new Date("2024-03-08T06:00:00.000Z");
+    await owner.api("/workspace/settings/checkout", 204, "PATCH", { taxRateBps: 0, taxMode: "exclusive" });
+    const { data: aiCatalog } = await owner.api("/workspace/products", 201, "POST", {
+      name: "AI report item", category: "AI", unit: "piece", hasVariants: true,
+      skus: [{ variantLabel: "Standard", skuCode: "AI-SKU", sellingPriceMinor: 5000, costPriceMinor: 2000 }],
+    });
+    const aiSkuId = aiCatalog.skus[0]._id;
+    await owner.api("/workspace/stock/opening", 201, "POST", { skuId: aiSkuId, locationId, quantity: 20 });
+
+    const { data: aiInvite } = await owner.api("/workspace/team", 201, "POST", {
+      fullName: "AI worker", workerId: "AIWORK", preset: "cashier",
+      permissions: { pos: true, aiInsights: true }, assignedLocationIds: [locationId],
+    });
+    assert.equal(aiInvite.worker.permissions.aiInsights, true);
+    const aiWorkerApi = actor();
+    await aiWorkerApi("/auth/login", 200, "POST", {
+      mode: "worker", shopCode: owner.shopCode, workerId: "AIWORK", password: aiInvite.temporaryPassword,
+    });
+    await aiWorkerApi("/workspace", 403);
+    await aiWorkerApi("/auth/change-first-password", 200, "POST", {
+      currentPassword: aiInvite.temporaryPassword, newPassword: password,
+    });
+
+    async function aiSell(api, quantity) {
+      const body = { locationId, items: [{ skuId: aiSkuId, quantity }] };
+      const { data: quote } = await api("/workspace/sales/quote", 200, "POST", body);
+      return (await api("/workspace/sales", 201, "POST", {
+        ...body, quoteId: quote.quoteId, requestId: randomUUID(), paymentMethod: "cash",
+      })).data;
+    }
+    const ownerSale = await aiSell(owner.api, 2);
+    const workerSale = await aiSell(aiWorkerApi, 1);
+    await db.collection("sales").updateMany(
+      { _id: { $in: [id(ownerSale._id), id(workerSale._id)] } }, { $set: { createdAt: aiDay } },
+    );
+
+    const prompts = [];
+    let summary = "Owner summary: AI-SKU led sales.";
+    const provider = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        try { prompts.push(JSON.parse(raw)); } catch { prompts.push(undefined); }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: summary } }] }));
+      });
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    const saved = {
+      key: process.env.NVIDIA_API_KEY, base: process.env.NVIDIA_BASE_URL, model: process.env.NVIDIA_MODEL,
+    };
+    process.env.NVIDIA_API_KEY = "test-key";
+    process.env.NVIDIA_BASE_URL = `http://127.0.0.1:${provider.address().port}/v1`;
+    process.env.NVIDIA_MODEL = "test-model";
+    t.after(async () => {
+      if (saved.key === undefined) delete process.env.NVIDIA_API_KEY;
+      else process.env.NVIDIA_API_KEY = saved.key;
+      if (saved.base === undefined) delete process.env.NVIDIA_BASE_URL;
+      else process.env.NVIDIA_BASE_URL = saved.base;
+      if (saved.model === undefined) delete process.env.NVIDIA_MODEL;
+      else process.env.NVIDIA_MODEL = saved.model;
+      await new Promise((resolve) => provider.close(resolve));
+    });
+
+    const request = {
+      question: "How did sales change, and what sold best?",
+      period: "custom", from: "2024-03-08", to: "2024-03-08", locationId,
+    };
+    const { data: ownerAnswer } = await owner.api("/workspace/ai/ask", 200, "POST", request);
+    assert.equal(ownerAnswer.answer, summary);
+    assert.deepEqual(ownerAnswer.period, { from: "2024-03-08", to: "2024-03-08", timeZone: "Asia/Kolkata" });
+    assert.equal(ownerAnswer.scope.userScoped, false);
+    assert.equal(ownerAnswer.scope.locationId, locationId);
+    assert.ok(ownerAnswer.sources.some(({ label, url }) => label === "Sales report" && url.includes("/app/reports?")));
+    assert.equal(prompts.length, 1);
+    const ownerPrompt = prompts[0].messages[1].content;
+    assert.match(ownerPrompt, /"invoices": 2/);
+    assert.match(ownerPrompt, /"netSales": 150/);
+    assert.match(ownerPrompt, /"grossMargin": 90/);
+    assert.match(ownerPrompt, /AI-SKU/);
+    assert.doesNotMatch(ownerPrompt, /customer/i);
+
+    await owner.api("/workspace/ai/ask", 200, "POST", request);
+    assert.equal(prompts.length, 1, "identical answers are cached");
+
+    const { data: workerAnswer } = await aiWorkerApi("/workspace/ai/ask", 200, "POST", request);
+    assert.equal(workerAnswer.scope.userScoped, true);
+    assert.equal(workerAnswer.scope.locationId, locationId);
+    assert.equal(prompts.length, 2);
+    const workerPrompt = prompts[1].messages[1].content;
+    assert.match(workerPrompt, /"invoices": 1/);
+    assert.match(workerPrompt, /"netSales": 50/);
+    assert.match(workerPrompt, /"costOfGoods": null/);
+    assert.match(workerPrompt, /"grossMargin": null/);
+    assert.doesNotMatch(workerPrompt, /customer/i);
+
+    const { data: aiBranch } = await owner.api("/workspace/locations", 201, "POST", { name: "AI branch" });
+    await aiWorkerApi("/workspace/ai/ask", 403, "POST", { ...request, locationId: aiBranch.id });
+    const noAI = await worker(owner, "NOAI", { pos: true }, [locationId]);
+    await noAI.api("/workspace/ai/ask", 403, "POST", request);
+
+    const beforeEmpty = prompts.length;
+    const { data: emptyAnswer } = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, question: "Any sales on this quiet day?", from: "2020-01-01", to: "2020-01-01",
+    });
+    assert.equal(emptyAnswer.hasData, false);
+    assert.equal(emptyAnswer.answer, "No sales or stock data for this period. Try a different date range.");
+    assert.equal(prompts.length, beforeEmpty, "no-data answers do not call the model");
+
+    delete process.env.NVIDIA_API_KEY;
+    const { data: unavailableAnswer } = await owner.api("/workspace/ai/ask", 503, "POST", {
+      ...request, question: "What is my net sales?",
+    });
+    assert.equal(unavailableAnswer.code, "AI_UNAVAILABLE");
+  });
+
+});

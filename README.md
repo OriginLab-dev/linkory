@@ -1,0 +1,60 @@
+# Linkory
+
+## Local development
+
+Copy `backend/.env.example` to `backend/.env` and set `MONGODB_URI` to a MongoDB replica-set connection string. Run `npm install` in both `backend` and `frontend` on a clean checkout. From `backend`, run `npm run dev`. From `frontend` in a second terminal, run `npm run dev` and open the Vite URL.
+
+To test owner password recovery without an email provider, use **Forgot password?** or open **Workspace → Settings → Account recovery** to request a verification email. In development, when no mail provider variables are set, the backend writes account links to `backend/auth-mail.local`. Open the latest verification link, then request a reset link. Keep the local file private because it contains live account links.
+
+## Production
+
+1. Run `npm run build` in both `frontend` and `backend`.
+2. Configure `NODE_ENV=production`, `MONGODB_URI`, and `AUTH_ORIGIN` with the public HTTPS origin. When an HTTPS reverse proxy fronts Express, configure `TRUST_PROXY_HOPS` to match the trusted proxy path.
+3. For account mail, set `RESEND_API_KEY` and `ACCOUNT_EMAIL_FROM` with a verified sender. Resend takes precedence over SMTP when both are configured. The local mail file is available only in development.
+4. From `backend`, run `npm start`. Express serves the built React app and its API on the same origin.
+
+Workspace writes are rate limited to 300 changes per minute per session; further requests receive `429 RATE_LIMITED` with `Retry-After`. Express also sends CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, and HSTS (production) headers.
+
+## Point of sale
+
+Open **Workspace → Settings → Checkout and receipts** to set the default tax rate, choose tax-inclusive or tax-exclusive catalog prices, and save an optional receipt footer. Existing shops default to 0% tax-exclusive until an owner changes the setting. An owner can set an optional tax rate and HSN code on each SKU. An empty SKU rate uses the shop default and an explicit 0% overrides it. Invoices preserve the rate and HSN on each line and show a tax breakdown for mixed carts. Checkout records Cash, Card, or UPI payments and refunds taken outside Linkory.
+
+Checkout, receipts, and returns store money as integer paise. Inventory balances, ledger movements, and stock receipts store integer milli-units and return quantities to three decimal places. Checkout uses half-up rounding at the line level for price multiplied by quantity and for tax on the discounted line. A cart discount is allocated by rounded cumulative line subtotals, so allocated amounts add up to the recorded discount. Inclusive tax is shown as part of the recorded total. Stock receipts round each extended line cost before summing. Returns use the difference between rounded cumulative refunds from the original invoice, so a full return refunds exactly the amount paid.
+
+**Print receipt** opens an invoice's print layout. Select the paper size in the browser print dialog to use a thermal roll or A4. Verify the tax configuration and receipt requirements for your shop before recording live sales.
+
+
+## Inventory data upgrade
+
+From `backend`, run `npm run migrate:inventory` to count legacy inventory documents. Run `npm run migrate:inventory -- --apply` to convert existing balances, movements, and receipts after upgrading all instances that write inventory. The command is idempotent. This version reads both formats during the upgrade.
+
+Opening stock is recorded once per SKU and location. Use **Adjust stock** on Stock levels or a product to add or remove quantity with a required reason. Adjustments and their audit events commit together. Damaged returns record the damaged quantity in the ledger with zero change to sellable stock.
+
+**Stock counts** keep a reviewable record of physical counts. Save a count as a draft to snapshot the recorded balance for each SKU, review the expected, counted, and variance columns, then post it. Posting applies the variance in one transaction and writes a `physicalCount` movement per changed SKU. If stock changed after the draft was saved, posting stops with `COUNT_STALE` so the count can be rechecked instead of overwriting newer activity. Owners and workers with `adjustStock` can count their assigned locations.
+
+Workspace list APIs return `nextCursor` when another page exists. Pass that value as `cursor` using the same search and filters. `pageSize` optionally requests a smaller page. The corresponding screens have previous and next controls.
+
+## Reports, reconciliation and alerts
+
+**Workspace → Reports** totals net sales, invoice count, average sale, popular products and sales by day for a date range and location. Owners see every invoice in the shop. Workers need the `viewReports` grant and see only their own invoices at assigned locations. Cost and margin appear only when `viewCosts` is granted and the sold lines carry a cost snapshot. **Export CSV** downloads one row per invoice with the same filters and scope as the on-screen report.
+
+**Workspace → Stock reconciliation** rebuilds each SKU balance from posted inventory movements and compares it with the on-hand balance. Filter by SKU or date, review the movement history and any posted stock count, and use a non-zero variance to find a missing or duplicated entry.
+
+**Notifications** show low-stock, out-of-stock and, when the worker can receive stock, dispatched transfers awaiting receipt. A transfer alert links straight to its receive screen.
+
+## AI insights
+
+**Workspace → AI Insights** gives owners a weekly read-only summary and a place to ask questions about sales and stock. The backend runs the same scoped report queries used by the reports, stock and reconciliation screens, sends only aggregated figures to NVIDIA Nemotron, and returns a short answer with its period, location scope, and links back to the source reports. Customer names, emails, phone numbers and tax IDs are never sent.
+
+Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Identical questions are cached briefly, and if `NVIDIA_API_KEY` is missing or the provider fails, the page shows a service-unavailable message instead of crashing. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL` and `NVIDIA_MODEL` in `backend/.env`.
+
+## Automated tests
+
+- From `backend`, run `npm test`. Set `MONGODB_TEST_URI` to a replica-set URI with permission to create and drop databases to include the transaction suite. The suite creates a randomly named database and removes it on exit.
+- From `frontend`, install Chromium with `npx playwright-core install chromium` or set `LINKORY_CHROMIUM_PATH` to an installed Chrome or Edge executable. Run `npm test` for browser coverage of pagination, adjustment permissions, reports, reconciliation, transfers, AI insights, and retry behavior.
+
+## Deployment credentials
+
+Provision and verify replacement credentials before removing the old ones. Restrict Atlas Network Access to the trusted IPv4 egress addresses of the development and deployed clients, or use the deployment's private connectivity. Verify connectivity from each client before removing `0.0.0.0/0`. Keep MongoDB, SMTP, and Resend credentials in the deployment secret store.
+
+[Atlas network access](https://www.mongodb.com/docs/atlas/security/ip-access-list/) · [Resend sender verification](https://resend.com/docs/dashboard/domains/introduction)

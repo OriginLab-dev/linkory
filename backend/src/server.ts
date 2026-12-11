@@ -1,0 +1,118 @@
+import "dotenv/config";
+import { extname } from "node:path";
+import { fileURLToPath } from "node:url";
+import express from "express";
+import type { ErrorRequestHandler } from "express";
+import mongoose from "mongoose";
+import { createAuthRouter } from "./auth.js";
+import { createWorkspaceRouter } from "./workspace.js";
+
+const app = express();
+const port = Number(process.env.PORT ?? 5000);
+const configuredOrigin = process.env.AUTH_ORIGIN;
+const origin = configuredOrigin ? new URL(configuredOrigin).origin : undefined;
+const allowedOrigins = origin ? [origin] : [
+  "http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173",
+  "http://localhost:4173", "http://127.0.0.1:4173", "http://[::1]:4173",
+];
+const proxySetting = process.env.TRUST_PROXY_HOPS ?? process.env.TRUST_PROXY;
+const proxyHops = proxySetting === undefined || proxySetting === "" ? 0 : Number(proxySetting);
+if (process.env.NODE_ENV === "production" && !origin?.startsWith("https://")) {
+  throw new Error("Set AUTH_ORIGIN to the public HTTPS origin in production.");
+}
+if (proxySetting !== undefined && proxySetting !== "" && !/^\d+$/.test(proxySetting)) {
+  throw new Error("TRUST_PROXY_HOPS must be a non-negative integer.");
+}
+if (!Number.isSafeInteger(proxyHops) || proxyHops < 0) {
+  throw new Error("TRUST_PROXY_HOPS must be a non-negative integer.");
+}
+if (process.env.NODE_ENV === "production" && proxySetting === undefined) {
+  console.warn("TRUST_PROXY_HOPS is not set. Set it to the number of trusted reverse proxies so client IPs and secure cookies stay correct.");
+}
+app.set("trust proxy", proxyHops);
+
+const contentSecurityPolicy = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self'",
+  "connect-src 'self'",
+].join("; ");
+
+app.use((_req, res, next) => {
+  res.set({
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": contentSecurityPolicy,
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  });
+  if (process.env.NODE_ENV === "production") {
+    res.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
+
+app.use("/api", (req, res, next) => {
+  if (req.method !== "GET" && !allowedOrigins.includes(req.get("Origin") ?? "")) {
+    res.set("Cache-Control", "no-store").status(403).json({
+      code: "ORIGIN_REQUIRED",
+      message: "This request must come from Linkory.",
+    });
+    return;
+  }
+  next();
+});
+app.use(express.json({ limit: "64kb" }));
+
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok", databaseConnected: mongoose.connection.readyState === 1 });
+});
+
+const auth = process.env.MONGODB_URI ? await initializeAuth(process.env.MONGODB_URI) : undefined;
+if (auth && mongoose.connection.db) {
+  app.use("/api/auth", auth.router);
+  app.use("/api/workspace", await createWorkspaceRouter(mongoose.connection.db, auth.requireAuth));
+} else {
+  app.use(["/api/auth", "/api/workspace"], (_req, res) => {
+    res.set("Cache-Control", "no-store").status(503).json({ message: "Account services are temporarily unavailable." });
+  });
+}
+
+async function initializeAuth(uri: string) {
+  try {
+    // Force IPv4 so dual-stack/IPv6 connections do not fail Atlas IPv4 allowlists.
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, family: 4 });
+    return await createAuthRouter(mongoose.connection.db!, origin);
+  } catch (error) {
+    console.error("MongoDB auth initialization failed", error instanceof Error ? error.name : "");
+  }
+}
+
+const bodyError: ErrorRequestHandler = (error, _req, res, next) => {
+  const status = error.status;
+  if (status !== 400 && status !== 413) return next(error);
+  res.status(status).json({ message: "The request could not be read. Check your entries and try again." });
+};
+app.use(bodyError);
+
+app.use("/api", (_req, res) => res.status(404).json({ message: "API route not found." }));
+
+if (process.env.NODE_ENV === "production") {
+  const assets = fileURLToPath(new URL("../../frontend/dist/", import.meta.url));
+  app.use(express.static(assets, { index: false }));
+  app.get(/.*/, (req, res, next) => {
+    if (extname(req.path) || !req.accepts("html")) return next();
+    res.set("Cache-Control", "no-cache").sendFile("index.html", { root: assets });
+  });
+}
+
+app.listen(port, () => {
+  console.log(`Linkory API running on port ${port}`);
+});
