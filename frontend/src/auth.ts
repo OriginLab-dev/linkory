@@ -1,4 +1,5 @@
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
+import { navigate } from './router'
 
 export type Workspace = {
   type: 'workspace'
@@ -30,7 +31,7 @@ async function request<T>(route: string, options: RequestInit) {
   const json = await response.json().catch(() => undefined)
   if (!response.ok || !json) {
     if (response.status === 401 && route.startsWith('workspace') && window.location.pathname.startsWith('/app')) {
-      window.location.replace('/login')
+      navigate('/login', { replace: true })
     }
     throw new AuthRequestError(typeof json?.message === 'string' ? json.message : unavailable, response.status, json?.code, json?.details)
   }

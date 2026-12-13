@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom'
 import { authPost, useAuthAction, useSession } from './auth'
 import type { AuthSession, Workspace } from './auth'
 import { showNavigationSuccess } from './toast'
+import { navigate, useLocation } from './router'
 import WorkspacePage, { CopyValue } from './Workspace'
 import { AnimatedHome, HomePreview } from './HomeMotion'
 import './App.css'
@@ -99,7 +100,7 @@ function Home({ session }: { session: AuthSession | null | undefined }) {
   function signOut() {
     void action.run(async () => {
       await authPost('logout')
-      window.location.replace('/')
+      navigate('/', { replace: true })
     })
   }
   return (
@@ -239,7 +240,7 @@ function AuthError({ message }: { message: string }) {
 function SuccessDialog({ shopCode }: { shopCode: string }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const continueButton = useRef<HTMLButtonElement>(null)
-  const openWorkspace = () => window.location.replace('/app')
+  const openWorkspace = () => navigate('/app', { replace: true })
 
   useEffect(() => {
     const element = dialog.current
@@ -282,7 +283,7 @@ function Login({ initial }: { initial: AuthSession | null }) {
         throw new Error('Could not confirm sign-in. Try again.')
       }
       if (session.type === 'workspace') {
-        window.location.replace('/app')
+        navigate('/app', { replace: true })
         return
       }
       setMode(session)
@@ -516,8 +517,8 @@ function AccountEntry({ path }: { path: '/register' | '/login' }) {
   const { session, error, retry } = useSession()
 
   useEffect(() => {
-    if (session?.type === 'workspace') window.location.replace('/app')
-    else if (session && path === '/register') window.location.replace('/login')
+    if (session?.type === 'workspace') navigate('/app', { replace: true })
+    else if (session && path === '/register') navigate('/login', { replace: true })
   }, [session, path])
 
   if (error || session === undefined || session?.type === 'workspace' || (session && path === '/register')) {
@@ -541,8 +542,9 @@ function HomeEntry() {
 }
 
 function App() {
+  useLocation()
   const path = window.location.pathname.replace(/\/+$/, '') || '/'
-  useEffect(showNavigationSuccess, [])
+  useEffect(showNavigationSuccess, [path])
   useEffect(() => {
     const recovery = recoveryContent[path as keyof typeof recoveryContent]
     const title = workspaceTitle(path)

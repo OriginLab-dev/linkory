@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { authPost, useAuthAction, useWorkspaceQuery } from './auth'
 import { SaleDialog, SalesLoad } from './SalesUI'
+import { navigate } from './router'
 
 const iconPaths = {
   search: 'm21 21-4.3-4.3M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z',
@@ -225,7 +226,7 @@ export function ProfilePage() {
         <dl className="shop-profile"><div><dt>Status</dt><dd><span className="stock-badge in_stock">Active</span></dd></div></dl>
         <button className="button remove full" type="button" disabled={signOut.pending} onClick={() => void signOut.run(async () => {
           await authPost('logout')
-          window.location.replace('/login')
+          navigate('/login', { replace: true })
         })}>{signOut.pending ? 'Signing out…' : 'Sign out'}</button>
         {signOut.error && <p className="form-status" role="alert">{signOut.error}</p>}
       </section>

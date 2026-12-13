@@ -252,6 +252,26 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     await page.close();
   });
 
+  await t.test("internal links navigate without reloading the document", async () => {
+    const { page } = await workspace(true);
+    try {
+      await page.evaluate(() => { window.linkoryDocumentMarker = "preserved"; });
+      await page.getByRole("link", { name: "Stock counts" }).click();
+      await page.getByRole("link", { name: "CNT-001" }).waitFor();
+      assert.equal(new URL(page.url()).pathname, "/app/counts");
+      assert.equal(await page.evaluate(() => window.linkoryDocumentMarker), "preserved");
+      await page.goBack();
+      await page.getByRole("link", { name: "FIRST product" }).waitFor();
+      assert.equal(new URL(page.url()).pathname, "/app/stock");
+      assert.equal(await page.evaluate(() => window.linkoryDocumentMarker), "preserved");
+      await page.goForward();
+      await page.getByRole("link", { name: "CNT-001" }).waitFor();
+      assert.equal(new URL(page.url()).pathname, "/app/counts");
+    } finally {
+      await page.close();
+    }
+  });
+
   await t.test("changing the list route resets the cursor even after removing the filter", async () => {
     const { page } = await workspace(true);
     await page.getByRole("button", { name: "Next page" }).click();
@@ -633,6 +653,7 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     await page.getByLabel("Quantity", { exact: true }).fill("1.25");
     await page.getByRole("button", { name: "Add item" }).click();
     await page.getByRole("button", { name: "Save draft" }).click();
+    await page.getByText("Transfer draft saved.").waitFor();
     await page.getByText("Draft", { exact: true }).waitFor();
     await page.getByRole("link", { name: "Dispatch transfer" }).click();
     await page.getByRole("button", { name: "Confirm dispatch" }).click();

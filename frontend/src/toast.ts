@@ -1,12 +1,13 @@
 import { toast } from 'react-toastify'
 import type { Id, ToastOptions } from 'react-toastify'
+import { navigate } from './router'
 
 type NotifyOptions = Omit<ToastOptions, 'type'>
 const navigationNotice = 'linkory.success'
 
 export function navigateWithSuccess(path: string, message: string) {
   try { window.sessionStorage.setItem(navigationNotice, message) } catch { /* Navigation still works without storage. */ }
-  window.location.assign(path)
+  navigate(path)
 }
 
 export function showNavigationSuccess() {

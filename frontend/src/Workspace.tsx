@@ -13,6 +13,7 @@ import { AIPage } from './AI'
 import { NotificationsPage, ProfilePage, WorkspaceAccountControls, WorkspaceSearch } from './WorkspaceTools'
 import type { StockAlerts } from './WorkspaceTools'
 import { notifyError, notifySuccess } from './toast'
+import { navigate } from './router'
 import { TransfersPage } from './StockTransfers'
 import { CountsPage } from './StockCounts'
 import './Workspace.css'
@@ -367,7 +368,7 @@ function WorkspaceShell({ session, data, path, onLocationAdded }: { session: Wor
         <div className="workspace-user"><strong>{user.fullName}</strong><p>{isOwner ? 'Shop owner' : inventoryWorker ? 'Inventory staff' : 'Cashier'}</p></div>
       </aside>
 
-      <main className="workspace-main" id="workspace-content" tabIndex={-1}>
+      <main className="workspace-main" id="workspace-content" tabIndex={-1} key={path}>
         {!knownPage ? <WorkspaceNotFound /> : denied ? <>
           <h1>Restricted workspace page</h1>
           <p className="workspace-intro">This page requires permission from your shop owner.</p>
@@ -423,7 +424,7 @@ export default function WorkspacePage({ path }: { path: string }) {
 
   useEffect(() => {
     if (session !== undefined && session?.type !== 'workspace') {
-      window.location.replace('/login')
+      navigate('/login', { replace: true })
     }
   }, [session])
 
@@ -437,7 +438,7 @@ export default function WorkspacePage({ path }: { path: string }) {
       if (active) setData({ locations: overview.locations, settings, setup: overview.setup })
     }).catch((failure: unknown) => {
       if (!active) return
-      if (failure instanceof AuthRequestError && failure.status === 401) window.location.replace('/login')
+      if (failure instanceof AuthRequestError && failure.status === 401) navigate('/login', { replace: true })
       else setError(failure instanceof Error ? failure.message : 'Could not open your workspace.')
     })
     return () => { active = false }
