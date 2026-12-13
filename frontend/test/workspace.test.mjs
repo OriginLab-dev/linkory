@@ -1254,14 +1254,14 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
       {
         _id: "SKU-VAR-L",
         skuCode: "TEA-L",
-        productName: "Masala Chai",
-        variantLabel: "Large",
+        productName: "Extra Long Cold Pressed Single Origin Assam Masala Chai",
+        variantLabel: "Large 500 g",
         category: "Tea",
-        unit: "cup",
+        unit: "pack",
         photoUrl: "/api/workspace/products/prod-tea/photo?v=1",
         sellingPriceMinor: 5000,
-        quantity: 8,
-        reorderLevel: 2,
+        quantity: 2,
+        reorderLevel: 3,
       },
       {
         _id: "SKU-NO-PHOTO",
@@ -1282,7 +1282,7 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
         unit: "pack",
         photoUrl: "/api/workspace/products/prod-broken/photo?v=1",
         sellingPriceMinor: 4000,
-        quantity: 6,
+        quantity: 0,
         reorderLevel: 1,
       },
     ];
@@ -1360,29 +1360,45 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
         await page.goto(origin + "/app/pos");
         await page.getByRole("button", { name: "Add Masala Chai, TEA-S" }).waitFor();
 
-        // Variants share parent product photo with alt="" and loading="lazy".
+        // Variants share parent product photo with alt="" and loading="lazy" inside a ~175px contain stage.
         const smallCard = page.locator("article.sale-product").filter({ hasText: "TEA-S" });
         const largeCard = page.locator("article.sale-product").filter({ hasText: "TEA-L" });
-        const smallImg = smallCard.locator(".sale-product-icon img");
-        const largeImg = largeCard.locator(".sale-product-icon img");
+        const smallImg = smallCard.locator(".sale-product-media img");
+        const largeImg = largeCard.locator(".sale-product-media img");
         await smallImg.waitFor();
         await largeImg.waitFor();
         assert.equal(await smallImg.getAttribute("alt"), "");
         assert.equal(await smallImg.getAttribute("loading"), "lazy");
         assert.equal(await smallImg.getAttribute("src"), "/api/workspace/products/prod-tea/photo?v=1");
         assert.equal(await largeImg.getAttribute("src"), "/api/workspace/products/prod-tea/photo?v=1");
-        const box = await smallCard.locator(".sale-product-icon").boundingBox();
-        assert.equal(box.width, 32);
-        assert.equal(box.height, 32);
+        assert.equal(await smallImg.evaluate((el) => getComputedStyle(el).objectFit), "contain");
+        const mediaBox = await smallCard.locator(".sale-product-media").boundingBox();
+        assert.equal(mediaBox.height, 175);
 
-        // Missing photo shows fallback SVG icon; broken photo falls back to SVG icon after onError.
+        // Name + variant middle dot, single-line price, and inline stock text treatments.
+        await smallCard.getByRole("heading", { name: "Masala Chai · Small" }).waitFor();
+        await smallCard.getByText("TEA-S · 10 in stock").waitFor();
+        await largeCard.getByText("TEA-L · Low stock · 2 left").waitFor();
+
+        // Missing photo shows fallback SVG icon; broken photo falls back to SVG icon after onError, keeping 175px area.
         const noPhotoCard = page.locator("article.sale-product").filter({ hasText: "WATER-1" });
-        assert.equal(await noPhotoCard.locator(".sale-product-icon img").count(), 0);
-        assert.equal(await noPhotoCard.locator(".sale-product-icon svg").count(), 1);
+        assert.equal(await noPhotoCard.locator(".sale-product-media img").count(), 0);
+        assert.equal(await noPhotoCard.locator(".sale-product-fallback svg").count(), 1);
+        assert.equal((await noPhotoCard.locator(".sale-product-media").boundingBox()).height, 175);
 
         const brokenCard = page.locator("article.sale-product").filter({ hasText: "COOKIE-1" });
-        await brokenCard.locator(".sale-product-icon svg").waitFor();
-        assert.equal(await brokenCard.locator(".sale-product-icon img").count(), 0);
+        await brokenCard.locator(".sale-product-fallback svg").waitFor();
+        assert.equal(await brokenCard.locator(".sale-product-media img").count(), 0);
+        await brokenCard.getByText("COOKIE-1 · Out of stock").waitFor();
+        assert.equal(await brokenCard.getByRole("button", { name: "Add Butter Cookie, COOKIE-1" }).isDisabled(), true);
+
+        // First row of 3 cards aligns horizontally with aligned Add buttons despite long product name wrapping.
+        const rowCards = await Promise.all([smallCard, largeCard, noPhotoCard].map((c) => c.boundingBox()));
+        assert.equal(Math.round(rowCards[0].y), Math.round(rowCards[1].y));
+        assert.equal(Math.round(rowCards[1].y), Math.round(rowCards[2].y));
+        const rowBtns = await Promise.all([smallCard, largeCard, noPhotoCard].map((c) => c.locator(".sale-product-add").boundingBox()));
+        assert.equal(Math.round(rowBtns[0].y + rowBtns[0].height), Math.round(rowBtns[1].y + rowBtns[1].height));
+        assert.equal(Math.round(rowBtns[1].y + rowBtns[1].height), Math.round(rowBtns[2].y + rowBtns[2].height));
         await audit(page, "#workspace-content", 1440);
       }
 

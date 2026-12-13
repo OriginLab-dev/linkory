@@ -60,9 +60,19 @@ function SkuIcon() {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5m8 4.5v9" /></svg>
 }
 
+function PlusIcon() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+}
+
+function DisabledAddIcon() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="m6.4 6.4 11.2 11.2" /></svg>
+}
+
 function SkuThumbnail({ photoUrl }: { photoUrl?: string | null }) {
   const [failedUrl, setFailedUrl] = useState('')
-  if (!photoUrl || failedUrl === photoUrl) return <SkuIcon />
+  if (!photoUrl || failedUrl === photoUrl) {
+    return <span className="sale-product-fallback"><SkuIcon /></span>
+  }
   return <img src={photoUrl} alt="" loading="lazy" decoding="async" onError={() => setFailedUrl(photoUrl)} />
 }
 
@@ -492,13 +502,27 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
               const level = sku.quantity <= 0 ? 'out' : sku.quantity <= sku.reorderLevel ? 'low' : 'in_stock'
               const inCart = Number(cart.find(({ skuId }) => skuId === sku._id)?.quantity || 0)
               return (
-                <article className="sale-product workspace-card" key={sku._id}>
-                  <div className="sale-product-top"><span className="sale-product-icon"><SkuThumbnail photoUrl={sku.photoUrl} /></span><strong>{formatMoney(sku.sellingPriceMinor, currency)}</strong></div>
-                  <h3>{sku.productName}{sku.variantLabel && <small>{sku.variantLabel}</small>}</h3>
-                  <p className="sale-sku">{sku.skuCode} · {sku.unit}</p>
-                  <span className={`stock-badge ${level}`}>{level === 'out' ? 'Out of stock' : level === 'low' ? 'Low stock' : 'In stock'} · {sku.quantity}</span>
-                  <button className="button add" type="button" disabled={sku.quantity <= inCart || actionPending}
-                    aria-label={`Add ${sku.productName}, ${sku.skuCode}`} onClick={() => addSku(sku)}>+ Add</button>
+                <article className="sale-product" key={sku._id}>
+                  <div className="sale-product-media"><SkuThumbnail photoUrl={sku.photoUrl} /></div>
+                  <div className="sale-product-header">
+                    <h3>{sku.productName}{sku.variantLabel ? ` · ${sku.variantLabel}` : ''}</h3>
+                    <strong className="sale-product-price">{formatMoney(sku.sellingPriceMinor, currency)}</strong>
+                  </div>
+                  <p className="sale-product-meta">
+                    <span>{sku.skuCode}</span>
+                    {' · '}
+                    {level === 'out' ? (
+                      <span className="sale-stock-out">Out of stock</span>
+                    ) : level === 'low' ? (
+                      <span className="sale-stock-low">Low stock · {sku.quantity} left</span>
+                    ) : (
+                      <span>{sku.quantity} in stock</span>
+                    )}
+                  </p>
+                  <button className="button sale-product-add" type="button" disabled={sku.quantity <= inCart || actionPending}
+                    aria-label={`Add ${sku.productName}, ${sku.skuCode}`} onClick={() => addSku(sku)}>
+                    {sku.quantity <= inCart ? <DisabledAddIcon /> : <PlusIcon />} Add
+                  </button>
                 </article>
               )
             })}
