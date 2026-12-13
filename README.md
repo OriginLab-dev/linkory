@@ -13,7 +13,11 @@ To test owner password recovery without an email provider, use **Forgot password
 3. For account mail, set `RESEND_API_KEY` and `ACCOUNT_EMAIL_FROM` with a verified sender. Resend takes precedence over SMTP when both are configured. The local mail file is available only in development.
 4. From `backend`, run `npm start`. Express serves the built React app and its API on the same origin.
 
-Workspace writes are rate limited to 300 changes per minute per session; further requests receive `429 RATE_LIMITED` with `Retry-After`. Express also sends CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, and HSTS (production) headers.
+Workspace writes are rate limited to 300 changes per minute per session; further requests receive `429 RATE_LIMITED` with `Retry-After`. Counters are stored in MongoDB as hashed fixed windows, so every backend instance shares the same limit and restarts do not reset it. Express also sends CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, and HSTS (production) headers.
+
+If MongoDB is unreachable at boot, the backend makes five connection attempts with 3, 6, 9, and 12 second delays, logging only the attempt number and error name. When the last attempt fails it exits with status `1`, so the start command must be supervised by a process manager that restarts a non-zero exit (`restart: always`, `Restart=always`, PM2, or the platform's equivalent). The worst case is about 80 seconds before that exit, which must fit inside the platform's startup timeout.
+
+Sign-in is limited twice: per IP address and per account. An owner email or worker identity with 30 failed attempts inside the current clock hour gets `429 ACCOUNT_LOCKED` until the next hour begins, whichever address the attempts come from. Successful sign-ins never count, unknown and known identities fail identically, and lock records store only a hash plus an expiry. Because an attacker can spend 30 attempts to keep a real account locked, this favours brute-force resistance over availability. Before relying on it publicly, consider a lower threshold with progressive delays, alerting on repeated lockouts, and a support unlock path. Password recovery still works while an account is locked, but a reset does not clear the counter, so either the counter record is removed by support or the account waits for the next hour. Locks are bucketed by clock hour rather than starting at the first failure, so a burst near the end of an hour clears sooner.
 
 ## Point of sale
 
@@ -44,9 +48,11 @@ Workspace list APIs return `nextCursor` when another page exists. Pass that valu
 
 ## AI insights
 
-**Workspace → AI Insights** gives owners a weekly read-only summary and a place to ask questions about sales and stock. The backend runs the same scoped report queries used by the reports, stock and reconciliation screens, sends only aggregated figures to NVIDIA Nemotron, and returns a short answer with its period, location scope, and links back to the source reports. Customer names, emails, phone numbers and tax IDs are never sent.
+**Workspace → AI Insights** gives owners and permitted workers a read-only summary, verified store figures and charts, follow-up questions, multilingual answers, reorder alerts, and feedback controls. The backend computes all totals via MongoDB aggregation pipelines, runs whitelisted scoped report tools, sends only aggregated figures to the configured NVIDIA API (`NVIDIA_BASE_URL`, default `https://integrate.api.nvidia.com/v1`), validates structured JSON responses and numeric claims against trusted figures, and falls back to a deterministic application summary if the provider fails when enough store data exists. Customer names, emails, phone numbers, and tax IDs are never sent. See [PRIVACY.md](./PRIVACY.md) for full third-party processing details.
 
-Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Identical questions are cached briefly, and if `NVIDIA_API_KEY` is missing or the provider fails, the page shows a service-unavailable message instead of crashing. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL` and `NVIDIA_MODEL` in `backend/.env`.
+Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Daily caps are enforced per user (10 questions / 30 summaries) and per shop (50 questions / 100 summaries). Identical questions are cached for 5 minutes in MongoDB, and provider/validation failures refund the reservation. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL`, and `NVIDIA_MODEL` in `backend/.env`.
+
+Weekly owner email digests (`backend/src/digest.ts`) use trusted application figures (no AI call, no customer PII), restrict recipients to active owners with email addresses, and use durable weekly idempotency keys (`digestDeliveries`). Owners can opt in or out via `PATCH /api/workspace/settings/digest`.
 
 ## Automated tests
 

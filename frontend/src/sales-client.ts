@@ -168,23 +168,207 @@ export function fetchReconciliation(filters: { locationId: string; skuId?: strin
 export type AIPeriod = { from: string; to: string; timeZone: string }
 export type AIScope = { locationId: string | null; locationName: string; userScoped: boolean }
 export type AISource = { label: string; url: string }
-export type AIAnswer = {
-  answer: string; period: AIPeriod; scope: AIScope; sources: AISource[]; hasData: boolean
+export type AIFigures = {
+  currency: string
+  timeZone: string
+  currentPeriod: { from: string; to: string }
+  previousPeriod: { from: string; to: string }
+  current: {
+    invoices: number
+    grossSales: number
+    netSales: number
+    refunded: number
+    discounts: number
+    tax: number
+    averageSale: number
+    costOfGoods: number | null
+    grossMargin: number | null
+    refundRatePercent: number | null
+  }
+  previous: { invoices: number; netSales: number }
+  salesChangePercent: number | null
+  topProducts: { productName: string; skuCode: string; unitsSold: number; revenue: number }[]
+  dailyTrend?: { date: string; invoices: number; netSales: number }[]
+  busiestDay: { date: string; invoices: number; netSales: number } | null
+  busiestHour: { hour: string; netSales: number } | null
+  fastSellersBelowReorder: {
+    skuId?: string
+    productName: string
+    skuCode: string
+    onHand: number
+    reorderLevel: number
+    daysOfStockRemaining?: number | null
+    suggestedReorderQty?: number
+    isEstimate?: boolean
+  }[]
+  paymentMix?: { payment: string; invoices: number; amount: number }[]
+  slowStock?: {
+    count30DayZeroSales: number
+    items: { skuId: string; productName: string; skuCode: string; onHand: number; unitsSoldLast30Days: number }[]
+  }
+  inventoryValue?: {
+    costBasis: number | null
+    retailBasis: number
+    valuedSkuCount: number
+    totalStockedSkuCount: number
+    basisNote: string
+  }
+  branchComparison?: { locationId: string; locationName: string; invoices: number; netSales: number }[]
 }
+export type AIAnswer = {
+  answer: string
+  answerId?: string
+  promptVersion?: string
+  fallback?: boolean
+  figures?: AIFigures
+  period: AIPeriod
+  scope: AIScope
+  sources: AISource[]
+  hasData: boolean
+}
+export type AIHistoryTurn = { role: 'user' | 'assistant'; content: string }
 export type AskRequest = {
   question: string
   period?: 'week' | 'month' | 'custom'
   from?: string
   to?: string
   locationId?: string
+  history?: AIHistoryTurn[]
+}
+export type ReorderAlertItem = {
+  skuId: string
+  productId: string
+  skuCode: string
+  productName: string
+  variantLabel?: string
+  locationId: string
+  locationName: string
+  onHand: number
+  reorderLevel: number
+  daysOfStockRemaining: number | null
+  suggestedReorderQty: number
+  isEstimate: boolean
+  type: 'out' | 'low'
+  snoozed: boolean
+  snoozedUntil?: string
+  reorderUrl: string
+  productUrl: string
 }
 
-export function askAI(request: AskRequest) {
+export function askAI(request: AskRequest, signal?: AbortSignal) {
   return workspaceRequest<AIAnswer>('/ai/ask', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
+    ...(signal && { signal }),
   })
+}
+
+export async function askAIStream(
+  request: AskRequest,
+  handlers: {
+    signal?: AbortSignal
+    onFigures?: (partial: { figures?: AIFigures; period: AIPeriod; scope: AIScope; sources: AISource[]; hasData: boolean }) => void
+    onStatus?: (status: { stage: string; characters?: number }) => void
+  } = {},
+): Promise<AIAnswer> {
+  const response = await fetch('/api/workspace/ai/ask/stream', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+    ...(handlers.signal && { signal: handlers.signal }),
+  })
+
+  if (response.status === 404 || !(response.headers.get('content-type') ?? '').includes('text/event-stream') || !response.body) {
+    return askAI(request, handlers.signal)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let currentEvent = 'message'
+  let finalAnswer: AIAnswer | undefined
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line.trim()) {
+          currentEvent = 'message'
+          continue
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+          continue
+        }
+        if (line.startsWith('data:')) {
+          const raw = line.slice(5).trim()
+          if (!raw) continue
+          const parsed = JSON.parse(raw) as unknown
+          if (currentEvent === 'figures' && handlers.onFigures) {
+            handlers.onFigures(parsed as { figures?: AIFigures; period: AIPeriod; scope: AIScope; sources: AISource[]; hasData: boolean })
+          } else if (currentEvent === 'status' && handlers.onStatus) {
+            handlers.onStatus(parsed as { stage: string; characters?: number })
+          } else if (currentEvent === 'done') {
+            finalAnswer = parsed as AIAnswer
+          } else if (currentEvent === 'error') {
+            const err = parsed as { status?: number; code?: string; message?: string }
+            throw new AuthRequestError(err.message ?? 'AI insights could not be loaded.', err.status ?? 503, err.code)
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (!finalAnswer) {
+    throw new AuthRequestError('AI response ended unexpectedly.', 503, 'AI_UNAVAILABLE')
+  }
+  return finalAnswer
+}
+
+export function sendAIFeedback(payload: {
+  answerId: string
+  rating: 'up' | 'down'
+  fallback?: boolean
+  locationId?: string | null
+  comment?: string
+}) {
+  return workspaceRequest<{ ok: boolean; answerId: string; rating: 'up' | 'down' }>('/ai/feedback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchReorderAlerts(locationId?: string) {
+  const params = new URLSearchParams()
+  if (locationId) params.set('locationId', locationId)
+  const query = params.toString()
+  return workspaceRequest<{ location: { id: string; name: string }; alerts: ReorderAlertItem[] }>(
+    `/ai/reorder-alerts${query ? `?${query}` : ''}`,
+  )
+}
+
+export function snoozeReorderAlert(skuId: string, locationId?: string, hours = 24) {
+  return workspaceRequest<{ skuId: string; locationId: string; snoozedUntil: string }>(
+    `/ai/reorder-alerts/${skuId}/snooze`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...(locationId && { locationId }), hours }),
+    },
+  )
+}
+
+export function formatMajorMoney(amount: number, currency = 'INR') {
+  return new Intl.NumberFormat('en-IN', { style: 'currency', currency }).format(amount)
 }
 
 export function formatMoney(minor: number, currency = 'INR') {
@@ -207,7 +391,7 @@ export function checkoutError(error: unknown, fallback: string) {
 }
 
 export function conflictItems(error: unknown) {
-  if (!(error instanceof AuthRequestError) || error.code !== 'STOCK_CHANGED') return []
+  if (!(error instanceof AuthRequestError) || (error.code !== 'STOCK_CHANGED' && error.code !== 'STOCK_CONFLICT')) return []
   const details = error.details as { items?: StockIssue[] } | undefined
   return details?.items ?? []
 }

@@ -59,6 +59,17 @@ app.use((_req, res, next) => {
   next();
 });
 
+// One line per API request. The query string, headers, cookies, bodies and tokens are never
+// logged; only the path without its query string, and path parameters here are opaque IDs.
+app.use("/api", (req, res, next) => {
+  const started = Date.now();
+  // Capture the path now: req.path reflects whichever router handled the request by finish time.
+  const path = req.originalUrl.split("?")[0];
+  res.on("finish", () => {
+    console.log(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms`);
+  });
+  next();
+});
 app.use("/api", (req, res, next) => {
   if (req.method !== "GET" && !allowedOrigins.includes(req.get("Origin") ?? "")) {
     res.set("Cache-Control", "no-store").status(403).json({
@@ -75,6 +86,34 @@ app.get("/api/health", (_req, res) => {
   res.json({ status: "ok", databaseConnected: mongoose.connection.readyState === 1 });
 });
 
+const authAttempts = 5;
+const authRetryDelays = [3_000, 6_000, 9_000, 12_000];
+
+// A database instance or its network access can still be coming online when the service boots.
+// Each failed attempt is logged safely and disconnected before the next, and the final failure
+// exits non-zero so the process manager restarts the service instead of leaving auth routes
+// half-initialised. The delays total 30 seconds on top of the connection timeouts.
+async function initializeAuth(uri: string) {
+  for (let attempt = 1; attempt <= authAttempts; attempt += 1) {
+    try {
+      // Force IPv4 so dual-stack/IPv6 connections do not fail Atlas IPv4 allowlists.
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, family: 4 });
+      return await createAuthRouter(mongoose.connection.db!, origin);
+    } catch (error) {
+      console.error(
+        `MongoDB auth initialization failed (attempt ${attempt}/${authAttempts})`,
+        error instanceof Error ? error.name : "unknown error",
+      );
+      await mongoose.disconnect().catch(() => {});
+      const delay = authRetryDelays[attempt - 1];
+      if (delay === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  console.error("MongoDB auth initialization failed after every attempt. Exiting so the process manager can restart the service.");
+  process.exit(1);
+}
+
 const auth = process.env.MONGODB_URI ? await initializeAuth(process.env.MONGODB_URI) : undefined;
 if (auth && mongoose.connection.db) {
   app.use("/api/auth", auth.router);
@@ -83,16 +122,6 @@ if (auth && mongoose.connection.db) {
   app.use(["/api/auth", "/api/workspace"], (_req, res) => {
     res.set("Cache-Control", "no-store").status(503).json({ message: "Account services are temporarily unavailable." });
   });
-}
-
-async function initializeAuth(uri: string) {
-  try {
-    // Force IPv4 so dual-stack/IPv6 connections do not fail Atlas IPv4 allowlists.
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, family: 4 });
-    return await createAuthRouter(mongoose.connection.db!, origin);
-  } catch (error) {
-    console.error("MongoDB auth initialization failed", error instanceof Error ? error.name : "");
-  }
 }
 
 const bodyError: ErrorRequestHandler = (error, _req, res, next) => {
@@ -113,6 +142,46 @@ if (process.env.NODE_ENV === "production") {
   });
 }
 
-app.listen(port, () => {
+const server = app.listen(port, () => {
   console.log(`Linkory API running on port ${port}`);
 });
+
+// Keep failure logs short and free of stacks, which can carry request data. A process that reaches
+// either handler is in an unknown state, so it exits and lets the process manager restart it.
+function describeError(error: unknown) {
+  if (!(error instanceof Error)) return String(error).slice(0, 300);
+  return `${error.name}: ${error.message}`.slice(0, 300);
+}
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", describeError(reason));
+  process.exit(1);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("Uncaught exception:", describeError(error));
+  process.exit(1);
+});
+
+// Stop accepting connections, let in-flight requests finish, then close the database. A second
+// signal is ignored, and a safety timer forces the exit if shutdown stalls.
+let shuttingDown = false;
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received. Shutting down.`);
+  const forced = setTimeout(() => {
+    console.error("Graceful shutdown did not finish within 10 seconds. Exiting.");
+    process.exit(1);
+  }, 10_000);
+  // The safety timer must not keep the process alive after a clean shutdown.
+  forced.unref();
+  server.close(async () => {
+    await mongoose.disconnect().catch(() => {});
+    clearTimeout(forced);
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

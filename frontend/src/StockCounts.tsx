@@ -5,6 +5,7 @@ import type { Workspace } from './auth'
 import { formatSaleDate, stableRequest } from './sales-client'
 import { SalesLoad } from './SalesUI'
 import { notifySuccess } from './toast'
+import { navigate } from './router'
 import { WorkspacePagination } from './WorkspacePagination'
 import { AccessDenied } from './WorkerOverview'
 import { countDetailPath } from './workspace-routes'
@@ -101,7 +102,7 @@ function NewCount({ locations, locationId }: { locations: Location[]; locationId
     request.current = key
     void action.run(async () => {
       const result = await workspaceMutation<{ count: StockCount }>('/stock/counts', 'POST', { ...payload, requestId: key.id })
-      window.location.assign(countUrl(result.count._id))
+      navigate(countUrl(result.count._id))
     })
   }
 

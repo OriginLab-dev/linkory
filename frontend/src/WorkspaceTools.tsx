@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
-import { authPost, useAuthAction, useWorkspaceQuery } from './auth'
+import { authGet, authPost, useAuthAction, useWorkspaceQuery } from './auth'
 import { SaleDialog, SalesLoad } from './SalesUI'
+import { clearPosStorage } from './offline-sales'
+import { navigate } from './router'
 
 const iconPaths = {
   search: 'm21 21-4.3-4.3M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z',
@@ -203,10 +205,22 @@ export function NotificationsPage({ data, loading, error, refresh }: { data?: St
 }
 
 type Profile = { fullName: string; email?: string; workerId?: string; role: 'owner' | 'worker'; shopName: string }
+type ActiveSession = { id: string; createdAt: string | null; expiresAt: string; current: boolean }
 
 export function ProfilePage() {
   const profile = useWorkspaceQuery<Profile>('/profile')
   const signOut = useAuthAction()
+  const signOutAll = useAuthAction()
+  const [sessions, setSessions] = useState<ActiveSession[]>()
+  useEffect(() => {
+    let active = true
+    authGet<{ sessions: ActiveSession[] }>('sessions').then(({ sessions: list }) => {
+      if (active) setSessions(list)
+    }).catch(() => {
+      if (active) setSessions([])
+    })
+    return () => { active = false }
+  }, [])
   if (!profile.data) return <SalesLoad loading={profile.loading} error={profile.error} retry={profile.refresh} />
   const { fullName, email, workerId, role, shopName } = profile.data
   return (
@@ -223,11 +237,28 @@ export function ProfilePage() {
       <section className="workspace-card" aria-labelledby="session-title">
         <h2 id="session-title">Session</h2>
         <dl className="shop-profile"><div><dt>Status</dt><dd><span className="stock-badge in_stock">Active</span></dd></div></dl>
+        {sessions && sessions.length > 0 && (
+          <ul className="session-list">
+            {sessions.map((session) => (
+              <li key={session.id}>
+                <span>{session.current ? 'This browser' : 'Another device'}</span>
+                <span className="workspace-note">Expires {new Date(session.expiresAt).toLocaleDateString()}</span>
+              </li>
+            ))}
+          </ul>
+        )}
         <button className="button remove full" type="button" disabled={signOut.pending} onClick={() => void signOut.run(async () => {
           await authPost('logout')
-          window.location.replace('/login')
+          clearPosStorage()
+          navigate('/login', { replace: true })
         })}>{signOut.pending ? 'Signing out…' : 'Sign out'}</button>
+        <button className="button remove full" type="button" disabled={signOutAll.pending} onClick={() => void signOutAll.run(async () => {
+          await authPost('logout-all')
+          clearPosStorage()
+          navigate('/login', { replace: true })
+        })}>{signOutAll.pending ? 'Signing out…' : 'Sign out everywhere'}</button>
         {signOut.error && <p className="form-status" role="alert">{signOut.error}</p>}
+        {signOutAll.error && <p className="form-status" role="alert">{signOutAll.error}</p>}
       </section>
     </div>
   )

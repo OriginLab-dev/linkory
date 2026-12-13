@@ -8,6 +8,8 @@ import mongoose from "mongoose";
 import { createAuthRouter } from "../dist/auth.js";
 import { createWorkspaceRouter } from "../dist/workspace.js";
 import { backfillInventoryUnits } from "../dist/migrate-inventory-units.js";
+import { digest } from "../dist/credentials.js";
+import { createMongoRateLimiter, rateLimitIdentity } from "../dist/rate-limit.js";
 
 const uri = process.env.MONGODB_TEST_URI;
 const password = "Linkory test " + randomUUID();
@@ -33,6 +35,8 @@ test("inventory and checkout transactions on a MongoDB replica set", {
   ownsDatabase = true;
   const app = express();
   app.use(express.json());
+  // Tests that need distinct client IPs send X-Forwarded-For.
+  app.set("trust proxy", 1);
   const auth = await createAuthRouter(db);
   app.use("/auth", auth.router);
   app.use("/workspace", await createWorkspaceRouter(db, auth.requireAuth));
@@ -52,7 +56,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       const nextCookie = response.headers.get("set-cookie");
       if (nextCookie) cookie = nextCookie.split(";")[0];
       if (expected !== undefined) assert.equal(response.status, expected, `${method} ${route} ${data?.code ?? ""} ${data?.message ?? ""}`);
-      return { status: response.status, data };
+      return { status: response.status, data, headers: response.headers };
     };
     api.cookie = () => cookie;
     return api;
@@ -82,6 +86,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
   const owner = await register("owner");
   const outsider = await register("outsider");
   const cashier = await worker(owner, "CASH", { pos: true, returns: true });
+  const cashier2 = await worker(owner, "CASH2", { pos: true });
   const inventory = await worker(owner, "STOCK", { receiveStock: true, adjustStock: true });
   const shop = { shopId: owner.shopId };
   const { data: workspace } = await owner.api("/workspace", 200);
@@ -134,15 +139,25 @@ test("inventory and checkout transactions on a MongoDB replica set", {
 
   await t.test("concurrent checkouts cannot oversell and request replay is idempotent", async () => {
     const cart = await checkout(cashier.api);
+    // Two devices signed in as different cashiers race for the same last unit.
     const results = await Promise.all([
       cashier.api("/workspace/sales", undefined, "POST", cart),
-      cashier.api("/workspace/sales", undefined, "POST", { ...cart, requestId: randomUUID() }),
+      cashier2.api("/workspace/sales", undefined, "POST", { ...cart, requestId: randomUUID() }),
     ]);
     assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
     sale = results.find((result) => result.status === 201).data;
+    const winnerApi = results[0].status === 201 ? cashier.api : cashier2.api;
     const winner = results[0].status === 201 ? cart.requestId : (await db.collection("sales").findOne({ _id: id(sale._id) })).requestId;
-    const replay = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
+    const replay = await winnerApi("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
     assert.equal(replay.data._id, sale._id);
+    // An offline retry may re-price the cart before replaying, so the quote is checked against
+    // live stock instead of being part of the request fingerprint.
+    const repriced = await winnerApi("/workspace/sales", 200, "POST", { ...cart, requestId: winner, quoteId: "a".repeat(64) });
+    assert.equal(repriced.data._id, sale._id);
+    const changedCart = await winnerApi("/workspace/sales", 409, "POST", {
+      ...cart, requestId: winner, items: [{ skuId: otherSkuId, quantity: 1 }],
+    });
+    assert.equal(changedCart.data.code, "REQUEST_CONFLICT");
     assert.equal(await quantityInDb(skuId), 0);
     assert.equal(await movements.countDocuments({ ...shop, type: "sale" }), 1);
     assert.equal(await db.collection("sales").countDocuments(shop), 1);
@@ -223,6 +238,39 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.deepEqual(history.taxByRate, data.taxByRate);
     await cashier.api(`/workspace/sales/${ownerSale._id}`, 403);
     await outsider.api(`/workspace/sales/${ownerSale._id}`, 404);
+  });
+
+  await t.test("an offline sale that loses the last unit can be reviewed and resubmitted once", async () => {
+    await balances.updateOne(stockKey(otherSkuId), { $set: { quantityMilli: 2000, updatedAt: new Date() } }, { upsert: true });
+    const pendingItems = [{ skuId: otherSkuId, quantity: 2 }];
+    const pendingQuote = (await cashier.api("/workspace/sales/quote", 200, "POST", { locationId, items: pendingItems })).data;
+    const requestId = randomUUID();
+    // Another device takes one unit before the queued sale can sync.
+    const winnerItems = [{ skuId: otherSkuId, quantity: 1 }];
+    const winnerQuote = (await cashier2.api("/workspace/sales/quote", 200, "POST", { locationId, items: winnerItems })).data;
+    const win = await cashier2.api("/workspace/sales", 201, "POST", {
+      locationId, items: winnerItems, quoteId: winnerQuote.quoteId, requestId: randomUUID(), paymentMethod: "card",
+    });
+    assert.equal(await quantityInDb(otherSkuId), 1000);
+    const conflict = await cashier.api("/workspace/sales", 409, "POST", {
+      locationId, items: pendingItems, quoteId: pendingQuote.quoteId, requestId, paymentMethod: "cash",
+    });
+    assert.equal(conflict.data.code, "STOCK_CHANGED");
+    assert.deepEqual(
+      conflict.data.details.items.map(({ requested, available, reason }) => ({ requested, available, reason })),
+      [{ requested: 2, available: 1, reason: "short" }],
+    );
+    assert.equal(await db.collection("sales").countDocuments({ ...shop, requestId }), 0);
+    // The cashier reviews the cart, reduces the quantity, and resubmits with the same request ID.
+    const revisedItems = [{ skuId: otherSkuId, quantity: 1 }];
+    const revised = (await cashier.api("/workspace/sales/quote", 200, "POST", { locationId, items: revisedItems })).data;
+    const resubmit = await cashier.api("/workspace/sales", 201, "POST", {
+      locationId, items: revisedItems, quoteId: revised.quoteId, requestId, paymentMethod: "cash",
+    });
+    assert.match(resubmit.data.invoiceNumber, /^INV-\d{3,}$/);
+    assert.equal(resubmit.data.totalMinor, win.data.totalMinor);
+    assert.equal(await quantityInDb(otherSkuId), 0);
+    assert.equal(await db.collection("sales").countDocuments({ ...shop, requestId }), 1);
   });
 
   await t.test("keyset pages preserve filters, timestamp ties and tenant isolation", async () => {
@@ -626,14 +674,49 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     );
 
     const prompts = [];
-    let summary = "Owner summary: AI-SKU led sales.";
+    let summary = JSON.stringify({
+      headline: "Main location recorded 150 INR net sales across 2 invoices from 2024-03-08 to 2024-03-08.",
+      insights: [
+        "AI-SKU led sales with 150 INR revenue.",
+        "Gross margin was 90 INR.",
+      ],
+      suggestedAction: "Review the Sales report for details.",
+    });
+    let workerSummary = JSON.stringify({
+      headline: "Main location recorded 50 INR net sales across 1 invoice from 2024-03-08 to 2024-03-08.",
+      insights: [
+        "AI-SKU sold 1 unit for 50 INR.",
+        "Cost data is not available for your role.",
+      ],
+      suggestedAction: "Review the Sales report for details.",
+    });
+    let failure = "";
     const provider = http.createServer((req, res) => {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
       req.on("end", () => {
-        try { prompts.push(JSON.parse(raw)); } catch { prompts.push(undefined); }
+        let parsedBody;
+        try { parsedBody = JSON.parse(raw); } catch { parsedBody = undefined; }
+        prompts.push(parsedBody);
+        if (failure === "error") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "upstream failed" }));
+          return;
+        }
+        if (failure === "auth") {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        if (failure === "bad-json") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("not json");
+          return;
+        }
+        const userText = parsedBody?.messages?.at(-1)?.content ?? "";
+        const reply = userText.includes('"invoices":1') ? workerSummary : summary;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ choices: [{ message: { content: summary } }] }));
+        res.end(JSON.stringify({ choices: [{ message: { content: reply } }] }));
       });
     });
     provider.listen(0, "127.0.0.1");
@@ -643,7 +726,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     };
     process.env.NVIDIA_API_KEY = "test-key";
     process.env.NVIDIA_BASE_URL = `http://127.0.0.1:${provider.address().port}/v1`;
-    process.env.NVIDIA_MODEL = "test-model";
+    delete process.env.NVIDIA_MODEL;
     t.after(async () => {
       if (saved.key === undefined) delete process.env.NVIDIA_API_KEY;
       else process.env.NVIDIA_API_KEY = saved.key;
@@ -659,18 +742,32 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       period: "custom", from: "2024-03-08", to: "2024-03-08", locationId,
     };
     const { data: ownerAnswer } = await owner.api("/workspace/ai/ask", 200, "POST", request);
-    assert.equal(ownerAnswer.answer, summary);
+    assert.match(ownerAnswer.answer, /150 INR/);
+    assert.equal(ownerAnswer.fallback, false);
+    assert.ok(ownerAnswer.answerId);
+    assert.equal(ownerAnswer.figures.current.invoices, 2);
+    assert.equal(ownerAnswer.figures.current.netSales, 150);
+    assert.equal(ownerAnswer.figures.current.grossMargin, 90);
     assert.deepEqual(ownerAnswer.period, { from: "2024-03-08", to: "2024-03-08", timeZone: "Asia/Kolkata" });
     assert.equal(ownerAnswer.scope.userScoped, false);
     assert.equal(ownerAnswer.scope.locationId, locationId);
     assert.ok(ownerAnswer.sources.some(({ label, url }) => label === "Sales report" && url.includes("/app/reports?")));
     assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].model, "nvidia/nemotron-3.5-lightning-30b-a3b");
+    assert.deepEqual(prompts[0].chat_template_kwargs, { enable_thinking: false });
     const ownerPrompt = prompts[0].messages[1].content;
-    assert.match(ownerPrompt, /"invoices": 2/);
-    assert.match(ownerPrompt, /"netSales": 150/);
-    assert.match(ownerPrompt, /"grossMargin": 90/);
+    assert.match(ownerPrompt, /"invoices":2/);
+    assert.match(ownerPrompt, /"netSales":150/);
+    assert.match(ownerPrompt, /"grossMargin":90/);
     assert.match(ownerPrompt, /AI-SKU/);
     assert.doesNotMatch(ownerPrompt, /customer/i);
+
+    // Explain plan confirms AI sales queries use an index rather than a collection scan.
+    const explain = await db.collection("sales").find({
+      shopId: owner.shopId, locationId: id(locationId),
+      createdAt: { $gte: new Date("2024-03-08T00:00:00Z"), $lt: new Date("2024-03-09T00:00:00Z") },
+    }).explain("executionStats");
+    assert.equal(explain.queryPlanner.winningPlan.stage === "COLLSCAN", false, "sales query must use an index");
 
     await owner.api("/workspace/ai/ask", 200, "POST", request);
     assert.equal(prompts.length, 1, "identical answers are cached");
@@ -680,10 +777,10 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(workerAnswer.scope.locationId, locationId);
     assert.equal(prompts.length, 2);
     const workerPrompt = prompts[1].messages[1].content;
-    assert.match(workerPrompt, /"invoices": 1/);
-    assert.match(workerPrompt, /"netSales": 50/);
-    assert.match(workerPrompt, /"costOfGoods": null/);
-    assert.match(workerPrompt, /"grossMargin": null/);
+    assert.match(workerPrompt, /"invoices":1/);
+    assert.match(workerPrompt, /"netSales":50/);
+    assert.match(workerPrompt, /"costOfGoods":null/);
+    assert.match(workerPrompt, /"grossMargin":null/);
     assert.doesNotMatch(workerPrompt, /customer/i);
 
     const { data: aiBranch } = await owner.api("/workspace/locations", 201, "POST", { name: "AI branch" });
@@ -699,11 +796,363 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(emptyAnswer.answer, "No sales or stock data for this period. Try a different date range.");
     assert.equal(prompts.length, beforeEmpty, "no-data answers do not call the model");
 
+    // Daily limits are per user, per shop-local day and per category. Clear the counters so the
+    // numbers below describe only this block.
+    const usage = db.collection("aiUsage");
+    const shopUsage = db.collection("aiShopUsage");
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const ask = (question) => owner.api("/workspace/ai/ask", 200, "POST", { ...request, question });
+    const counter = async (category) =>
+      (await usage.find({}).toArray()).find((doc) => doc._id.endsWith(`:${category}`))?.count ?? 0;
+    assert.ok((await usage.indexes()).some((index) => index.key.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "aiUsage is cleaned up through a TTL index");
+    await usage.deleteMany({});
+    await shopUsage.deleteMany({});
+
+    // Ten typed questions are allowed; the eleventh is refused with the documented error.
+    for (let index = 1; index <= 10; index += 1) await ask(`Limit check ${index}: what sold best?`);
+    const limited = await owner.api("/workspace/ai/ask", 429, "POST", {
+      ...request, question: "Limit check 11: what sold best?",
+    });
+    assert.equal(limited.data.code, "AI_DAILY_LIMIT");
+    assert.match(limited.data.message, /question/);
+    assert.equal(await counter("ask"), 10);
+
+    // A cached answer is served even at the limit, so it neither counts nor is charged.
+    const cachedCalls = prompts.length;
+    await ask("Limit check 1: what sold best?");
+    assert.equal(prompts.length, cachedCalls, "the repeated question is served from cache");
+    assert.equal(await counter("ask"), 10);
+
+    // An empty report is answered before a use is reserved, so it is free even at the limit.
+    const emptyAtLimit = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, question: "Limit check: any sales?", from: "2020-01-01", to: "2020-01-01",
+    });
+    assert.equal(emptyAtLimit.data.hasData, false);
+    assert.equal(await counter("ask"), 10);
+
+    const [usageDoc] = await usage.find({}).toArray();
+    assert.match(usageDoc._id, new RegExp(`^[a-f0-9]{24}:${today}:(ask|summary)$`));
+    const hoursToExpiry = (usageDoc.expiresAt.getTime() - Date.now()) / 3_600_000;
+    assert.ok(hoursToExpiry > 47 && hoursToExpiry < 49, `counters expire after about 48 hours: ${hoursToExpiry}`);
+
+    // Provider failures refund the reservation and return deterministic fallback when enough data exists.
+    // Transient 5xx retries once (2 provider calls, 1 logical reservation); permanent 401 does not retry.
+    await usage.deleteMany({});
+    await shopUsage.deleteMany({});
+    for (const [mode, expectedCalls] of [["error", 2], ["auth", 1], ["bad-json", 1]]) {
+      failure = mode;
+      const before = prompts.length;
+      const fallbackRes = await owner.api("/workspace/ai/ask", 200, "POST", {
+        ...request, question: `Refund check (${mode}): what sold best?`,
+      });
+      assert.equal(fallbackRes.data.fallback, true, `${mode} returns deterministic fallback`);
+      assert.match(fallbackRes.data.answer, /150 INR/);
+      assert.equal(prompts.length - before, expectedCalls, `${mode} retry policy`);
+      assert.equal(await counter("ask"), 0, `${mode} failures refund the reservation`);
+    }
+    // When only prior-period data exists (current invoices === 0), neither AI nor a useful fallback exists -> 503.
+    failure = "error";
+    const noFallback = await owner.api("/workspace/ai/ask", 503, "POST", {
+      ...request, from: "2024-03-09", to: "2024-03-09", question: "No current data fallback check",
+    });
+    assert.equal(noFallback.data.code, "AI_UNAVAILABLE");
+    assert.equal(await counter("ask"), 0);
+
+    failure = "";
+    const ownerSummary = summary;
+    summary = "";
+    const blankFallback = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, question: "Refund check: blank answer",
+    });
+    assert.equal(blankFallback.data.fallback, true);
+    summary = ownerSummary;
+    assert.equal(await counter("ask"), 0, "a blank completion refunds the reservation");
+    await ask("Refund check: blank answer");
+    assert.equal(await counter("ask"), 1, "the retry of a refunded question charges once");
+
+    // Feedback and reorder alerts endpoints work with scoping.
+    await owner.api("/workspace/ai/feedback", 201, "POST", {
+      answerId: ownerAnswer.answerId, rating: "up", locationId,
+    });
+    const alertsRes = await owner.api(`/workspace/ai/reorder-alerts?locationId=${locationId}`, 200);
+    assert.ok(Array.isArray(alertsRes.data.alerts));
+
+    // Automatic summaries have their own allowance of thirty per day.
+    const summaryQuestion = "Summarize this week. Mention the top sellers, the busiest day and time, "
+      + "the sales change versus last week, and any fast sellers below reorder level.";
+    const dayOffset = (days) => new Date(Date.UTC(2024, 2, 8 + days)).toISOString().slice(0, 10);
+    await usage.deleteMany({});
+    await shopUsage.deleteMany({});
+    await ask("Questions still work next to summaries");
+    assert.equal(await counter("ask"), 1);
+    for (let index = 0; index < 30; index += 1) {
+      await owner.api("/workspace/ai/ask", 200, "POST", { ...request, question: summaryQuestion, to: dayOffset(index) });
+    }
+    assert.equal(await counter("summary"), 30);
+    assert.equal(await counter("ask"), 1, "summaries do not touch the question counter");
+    const summaryLimited = await owner.api("/workspace/ai/ask", 429, "POST", {
+      ...request, question: summaryQuestion, to: dayOffset(30),
+    });
+    assert.equal(summaryLimited.data.code, "AI_DAILY_LIMIT");
+    assert.match(summaryLimited.data.message, /summary/);
+
+    // Two requests racing for the first use of the day both succeed instead of colliding on the
+    // counter insert.
+    await usage.deleteMany({});
+    await shopUsage.deleteMany({});
+    const opening = await Promise.all([1, 2].map((index) =>
+      owner.api("/workspace/ai/ask", undefined, "POST", { ...request, question: `Opening race ${index}: what sold best?` })));
+    assert.deepEqual(opening.map((result) => result.status), [200, 200]);
+    assert.equal(await counter("ask"), 2, "the first-day counter insert is shared, not double counted");
+
+    // Two requests racing for the last use: exactly one is reserved and reaches the provider.
+    await usage.deleteMany({});
+    await shopUsage.deleteMany({});
+    for (let index = 1; index <= 9; index += 1) await ask(`Race check ${index}: what sold best?`);
+    assert.equal(await counter("ask"), 9);
+    const callsBeforeRace = prompts.length;
+    const race = await Promise.all([10, 11].map((index) =>
+      owner.api("/workspace/ai/ask", undefined, "POST", { ...request, question: `Race check ${index}: what sold best?` })));
+    assert.deepEqual(race.map((result) => result.status).sort(), [200, 429]);
+    assert.equal(race.find((result) => result.status === 429).data.code, "AI_DAILY_LIMIT");
+    assert.equal(await counter("ask"), 10);
+    assert.equal(prompts.length, callsBeforeRace + 1, "only the allowed request reaches the provider");
+
     delete process.env.NVIDIA_API_KEY;
     const { data: unavailableAnswer } = await owner.api("/workspace/ai/ask", 503, "POST", {
       ...request, question: "What is my net sales?",
     });
     assert.equal(unavailableAnswer.code, "AI_UNAVAILABLE");
+  });
+
+  await t.test("AI answers are cached in the shared collection", async () => {
+    const cache = db.collection("aiCache");
+    const docs = await cache.find({}).toArray();
+    assert.ok(docs.length > 0, "answers reached the shared cache");
+    assert.ok(docs.every((doc) => doc.expiresAt instanceof Date && doc.expiresAt > new Date()));
+    assert.ok(docs.every((doc) => doc.answer?.hasData === true && typeof doc.answer.answer === "string"));
+    assert.ok(docs.every((doc) => !JSON.stringify(doc).includes("test-key")), "no provider credentials in cached answers");
+    const indexes = await cache.indexes();
+    assert.ok(indexes.some((index) => index.key?.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "expired answers are removed by TTL");
+  });
+
+  await t.test("shared write limits use hashed fixed windows across instances", async () => {
+    // Two limiters model two backend instances sharing one database.
+    const first = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 3 });
+    const second = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 3 });
+    const key = "linkory_sid=" + randomUUID().replaceAll("-", "").repeat(2).slice(0, 64);
+    const at = Date.UTC(2024, 2, 8, 6, 0, 0);
+
+    for (let index = 0; index < 3; index += 1) {
+      assert.deepEqual(await first(key, at + index), { allowed: true, retryAfter: 0 });
+    }
+    assert.deepEqual(await second(key, at + 3), { allowed: false, retryAfter: 60 }, "the other instance sees the limit");
+    assert.equal((await second(key, at + 4)).allowed, false, "a denied write does not free budget");
+    const record = await db.collection("writeRateLimits").findOne({ _id: rateLimitIdentity(key, 60_000, at)._id });
+    assert.equal(record?.count, 3);
+    assert.match(record._id, /^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(record).includes(key), "the raw session cookie is never stored");
+    assert.equal((await second(key, at + 60_000)).allowed, true, "the next window starts a new counter");
+    assert.notEqual(
+      rateLimitIdentity(key, 60_000, at)._id,
+      rateLimitIdentity(key, 60_000, at + 60_000)._id,
+    );
+    const indexes = await db.collection("writeRateLimits").indexes();
+    assert.ok(indexes.some((index) => index.key?.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "old windows are removed by TTL");
+  });
+
+  await t.test("permission changes revoke only the edited worker's sessions", async () => {
+    const shop = await register("permowner");
+    const { data: shopWorkspace } = await shop.api("/workspace", 200);
+    const shopLocationId = shopWorkspace.locations[0].id;
+    const edited = await worker(shop, "EDIT", { pos: true }, [shopLocationId]);
+    const bystander = await worker(shop, "KEEP", { pos: true }, [shopLocationId]);
+    const sessions = db.collection("sessions");
+    const countFor = (membershipId) => sessions.countDocuments({ membershipId });
+
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true },
+    });
+    await edited.api("/workspace", 401);
+    await bystander.api("/workspace", 200);
+    assert.equal(await countFor(edited.id), 0, "the edited worker's sessions are revoked");
+    assert.ok(await countFor(bystander.id) > 0, "another worker keeps their session");
+
+    const relogin = actor();
+    const login = { mode: "worker", shopCode: shop.shopCode, workerId: "EDIT", password };
+    await relogin("/auth/login", 200, "POST", login);
+    await relogin("/workspace", 200);
+    assert.ok(await countFor(edited.id) > 0);
+
+    // Saving the same permissions or changing only locations must not sign the worker out.
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true },
+    });
+    await relogin("/workspace", 200);
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true }, assignedLocationIds: [shopLocationId],
+    });
+    await relogin("/workspace", 200);
+    assert.ok(await countFor(edited.id) > 0, "an unchanged or location-only edit keeps the session");
+  });
+
+  await t.test("active sessions expose safe metadata and sign-out-everywhere revokes them", async () => {
+    const shop = await register("sessionowner");
+    const email = "sessionowner@example.test";
+    const sessions = db.collection("sessions");
+    const userId = (await db.collection("users").findOne({ email }))._id;
+    const other = actor();
+    await other("/auth/login", 200, "POST", { mode: "owner", email, password });
+    assert.equal(await sessions.countDocuments({ userId }), 2, "two browsers hold two sessions");
+
+    const listed = await shop.api("/auth/sessions", 200);
+    assert.equal(listed.data.sessions.length, 2);
+    assert.equal(listed.data.sessions.filter((session) => session.current).length, 1);
+    for (const session of listed.data.sessions) {
+      assert.deepEqual(Object.keys(session).sort(), ["createdAt", "current", "expiresAt", "id"]);
+      assert.match(session.id, /^[a-f0-9]{16}$/);
+      assert.ok(!JSON.stringify(session).includes("tokenHash"), "token hashes stay in the database");
+    }
+    // Another account can only see its own sessions.
+    const outsiderSessions = (await outsider.api("/auth/sessions", 200)).data.sessions;
+    assert.equal(outsiderSessions.length, 1);
+    assert.ok(!outsiderSessions.some((session) => listed.data.sessions.some((own) => own.id === session.id)));
+
+    const cleared = await shop.api("/auth/logout-all", 204, "POST");
+    assert.match(cleared.headers.get("set-cookie"), /^linkory_sid=;/);
+    assert.equal(await sessions.countDocuments({ userId }), 0, "every session for the account is revoked");
+    await shop.api("/auth/me", 401);
+    await other("/auth/me", 401);
+    await outsider.api("/auth/me", 200);
+  });
+
+  await t.test("HTTPS deployments issue and clear __Host- cookies", async () => {
+    const secureApp = express();
+    secureApp.use(express.json());
+    const secureAuth = await createAuthRouter(db, "https://linkory.example");
+    secureApp.use("/auth", secureAuth.router);
+    const secureServer = secureApp.listen(0, "127.0.0.1");
+    await once(secureServer, "listening");
+    const base = "http://127.0.0.1:" + secureServer.address().port;
+    try {
+      const response = await fetch(base + "/auth/register", {
+        method: "POST", signal: AbortSignal.timeout(45_000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerName: "Host cookie", email: "hostcookie@example.test", password,
+          shopName: "Host cookie", businessName: "Host cookie", shopType: "Grocery & general retail",
+        }),
+      });
+      assert.equal(response.status, 201);
+      const setCookie = response.headers.get("set-cookie");
+      assert.match(setCookie, /^__Host-linkory_sid=[a-f0-9]{64};/);
+      assert.match(setCookie, /; Secure/);
+      assert.match(setCookie, /; Path=\//);
+      assert.doesNotMatch(setCookie, /; Domain=/i, "__Host- cookies must not set a domain");
+
+      const cookie = setCookie.split(";")[0];
+      const cleared = await fetch(base + "/auth/logout", {
+        method: "POST", signal: AbortSignal.timeout(45_000), headers: { cookie },
+      });
+      assert.equal(cleared.status, 204);
+      assert.match(cleared.headers.get("set-cookie"), /^__Host-linkory_sid=;/);
+      assert.equal(await db.collection("sessions").countDocuments({ tokenHash: digest(cookie.split("=")[1]) }), 0);
+    } finally {
+      await new Promise((resolve, reject) => secureServer.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  await t.test("account lockout counts failed logins per identity across IPs", async () => {
+    // Only throwaway identities in this temporary database are ever locked.
+    const locked = await register("lockowner");
+    const email = "lockowner@example.test";
+    const limits = db.collection("authRateLimits");
+    const lockWindow = 60 * 60_000;
+    const bucket = Math.floor(Date.now() / lockWindow);
+    const post = async (ip, route, body) => {
+      const response = await fetch(url + route, {
+        method: "POST", signal: AbortSignal.timeout(45_000),
+        headers: { "content-type": "application/json", "x-forwarded-for": ip },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, data: await response.json().catch(() => undefined), headers: response.headers };
+    };
+    const attempt = (ip, body) => post(ip, "/auth/login", body);
+    const ownerLogin = { mode: "owner", email, password };
+    const ownerLockId = digest(`${bucket}:owner:${email}`);
+
+    const wrong = await attempt("203.0.113.1", { ...ownerLogin, password: "wrong " + password });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.data.code, "INVALID_CREDENTIALS");
+    assert.equal((await limits.findOne({ _id: ownerLockId }))?.count, 1);
+
+    const good = await attempt("203.0.113.2", ownerLogin);
+    assert.equal(good.status, 200);
+    assert.equal((await limits.findOne({ _id: ownerLockId }))?.count, 1, "a successful login is not a failure");
+
+    const missing = await attempt("203.0.113.3", { mode: "owner", email: "ghost-lock@example.test", password });
+    const wrongAgain = await attempt("203.0.113.4", { ...ownerLogin, password: "wrong-again" });
+    assert.equal(missing.status, 401);
+    assert.deepEqual(missing.data, wrongAgain.data, "unknown and known emails fail identically");
+
+    const failIps = ["203.0.113.10", "203.0.113.11", "203.0.113.12"];
+    for (let index = 0; index < 28; index += 1) {
+      const result = await attempt(failIps[index % failIps.length], { ...ownerLogin, password: `wrong-${index}-${password}` });
+      assert.equal(result.status, 401, `owner failure ${index}`);
+    }
+    const record = await limits.findOne({ _id: ownerLockId });
+    assert.equal(record.count, 30);
+    assert.match(record._id, /^[a-f0-9]{64}$/);
+    assert.ok(!record._id.includes(email) && !record._id.includes(password), "only a hash of the identity is stored");
+    assert.equal(record.expiresAt.getTime(), (bucket + 1) * lockWindow, "the lock expires at the next clock hour");
+
+    const blocked = await attempt("203.0.113.20", ownerLogin);
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.data.code, "ACCOUNT_LOCKED", "the correct password does not bypass the lock");
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    const untilNextHour = Math.ceil(((bucket + 1) * lockWindow - Date.now()) / 1000);
+    assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && Math.abs(retryAfter - untilNextHour) <= 3,
+      `ACCOUNT_LOCKED points at the next clock hour: ${retryAfter} vs ${untilNextHour}`);
+    const blockedWrong = await attempt("203.0.113.21", { ...ownerLogin, password: "still-wrong" });
+    assert.equal(blockedWrong.status, 429);
+
+    const recovery = await post("203.0.113.22", "/auth/forgot-password", { email });
+    assert.ok([202, 503].includes(recovery.status), `recovery stays available while locked: ${recovery.status}`);
+    assert.notEqual(recovery.data?.code, "ACCOUNT_LOCKED");
+
+    // A full counter from the previous clock hour must not block the current hour.
+    await limits.deleteOne({ _id: ownerLockId });
+    const previousLockId = digest(`${bucket - 1}:owner:${email}`);
+    await limits.insertOne({ _id: previousLockId, count: 30, expiresAt: new Date(bucket * lockWindow) });
+    assert.equal((await limits.findOne({ _id: previousLockId }))?.count, 30);
+    const afterHour = await attempt("203.0.113.23", ownerLogin);
+    assert.equal(afterHour.status, 200, "the lock is scoped to the clock-hour bucket");
+
+    await worker(locked, "LOCK", { pos: true }, [locationId]);
+    const workerLogin = { mode: "worker", shopCode: locked.shopCode, workerId: "LOCK", password };
+    const workerLockId = digest(`${bucket}:worker:${JSON.stringify([locked.shopCode, "LOCK"])}`);
+    const workerIps = ["203.0.113.13", "203.0.113.14", "203.0.113.15", "203.0.113.16"];
+    for (let index = 0; index < 30; index += 1) {
+      const result = await attempt(workerIps[index % workerIps.length], { ...workerLogin, password: `wrong-${index}` });
+      assert.equal(result.status, 401, `worker failure ${index}`);
+    }
+    assert.equal((await limits.findOne({ _id: workerLockId }))?.count, 30);
+    const unknownWorker = await attempt("203.0.113.17", { ...workerLogin, workerId: "NOPE" });
+    assert.equal(unknownWorker.status, 401);
+    assert.equal(
+      (await limits.findOne({ _id: digest(`${bucket}:worker:${JSON.stringify([locked.shopCode, "NOPE"])}`) }))?.count,
+      1,
+      "an unknown worker ID is counted against its own identity",
+    );
+    const workerBlocked = await attempt("203.0.113.18", workerLogin);
+    assert.equal(workerBlocked.status, 429);
+    assert.equal(workerBlocked.data.code, "ACCOUNT_LOCKED");
+
+    const stored = await limits.find({}).toArray();
+    assert.ok(stored.every((doc) => /^[a-f0-9]{64}$/.test(doc._id)), "every rate-limit and lock record is hashed");
   });
 
 });

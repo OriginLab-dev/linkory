@@ -23,7 +23,7 @@ export function SaleDialog({ id, title, onClose, children, tone }: { id: string;
   )
 }
 
-export function SaleTotals({ totals, currency, estimate }: { totals?: Totals; currency: string; estimate?: number }) {
+export function SaleTotals({ totals, currency, estimate, totalEstimate }: { totals?: Totals; currency: string; estimate?: number; totalEstimate?: number }) {
   const amount = (value?: number) => value === undefined ? '—' : formatMoney(value, currency)
   const mixedRates = totals?.taxByRate && totals.taxByRate.length > 1 ? totals.taxByRate : undefined
   const inclusive = totals?.taxMode === 'inclusive' ? ', included' : ''
@@ -35,7 +35,7 @@ export function SaleTotals({ totals, currency, estimate }: { totals?: Totals; cu
       {mixedRates ? mixedRates.map(({ taxRateBps, taxMinor }) =>
         <div key={taxRateBps}><dt>Tax ({taxRateBps / 100}%{inclusive})</dt><dd>{amount(taxMinor)}</dd></div>) :
         <div><dt>{tax}</dt><dd>{amount(totals?.taxMinor)}</dd></div>}
-      <div className="sale-totals-total"><dt>Total</dt><dd>{amount(totals?.totalMinor)}</dd></div>
+      <div className="sale-totals-total"><dt>Total</dt><dd>{amount(totals?.totalMinor ?? totalEstimate)}</dd></div>
     </dl>
   )
 }
@@ -44,7 +44,7 @@ export function StockConflict({ items }: { items: StockIssue[] }) {
   if (!items.length) return null
   return (
     <section className="sale-alert" role="alert">
-      <h3>Stock changed</h3>
+      <h3>Stock changed. Review your cart.</h3>
       <ul>{items.map((item) => (
         <li key={item.skuId}><strong>{item.productName ?? item.skuCode ?? 'Unavailable item'}{item.productName && item.skuCode ? ` · ${item.skuCode}` : ''}</strong>
           {item.reason === 'unavailable' ? ' is no longer available.' : ` · requested ${item.requested}, available ${item.available}.`}

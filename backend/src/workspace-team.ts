@@ -122,7 +122,13 @@ export function createTeamRouter(db: Database, requireAuth: RequireAuth) {
         $set: { ...access, ...(assignedLocationIds && { assignedLocationIds }) },
       }, { session });
       if (!worker) throw missingWorker();
+      const permissionsChanged = permissionKeys.some(
+        (key) => (worker.permissions?.[key] ?? false) !== access.permissions[key],
+      );
       await recordActivity(db, scope, session, "worker_updated", worker.workerId ?? "");
+      // A worker keeps a signed-in session in every open tab, so a changed grant must end those
+      // sessions and force a fresh sign-in. It shares the transaction with the permission update.
+      if (permissionsChanged) await sessions.deleteMany({ userId: worker.userId, membershipId: worker._id }, { session });
     });
     res.status(204).end();
   });

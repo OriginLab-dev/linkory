@@ -62,6 +62,7 @@ export async function initializeSalesIndexes(db: Database) {
     db.collection("saleReturns").createIndexes([
       { key: { shopId: 1, requestId: 1 }, unique: true },
       { key: { shopId: 1, saleId: 1, createdAt: 1 } },
+      { key: { shopId: 1, createdAt: -1 } },
     ]),
     db.collection("heldCarts").createIndex({ shopId: 1, locationId: 1, cashierUserId: 1, createdAt: -1 }),
   ]);
@@ -113,18 +114,6 @@ function saleVisibility(scope: WorkspaceScope): Filter<Sale> {
 function publicItem(item: InvoiceItem, seeCosts: boolean) {
   const { costPriceMinor, ...visible } = item;
   return { ...visible, quantity: item.quantityMilli / 1000, ...(seeCosts && costPriceMinor !== undefined && { costPriceMinor }) };
-}
-
-function saleCost(sale: Sale, seeCosts: boolean) {
-  if (!seeCosts) return { hasCost: false, costMinor: 0 };
-  let hasCost = false;
-  let costMinor = 0;
-  for (const item of sale.items) {
-    if (item.costPriceMinor === undefined) continue;
-    hasCost = true;
-    costMinor += roundMinor(item.costPriceMinor, item.quantityMilli, 1000);
-  }
-  return { hasCost, costMinor };
 }
 
 function invoice(sale: Sale, scope: WorkspaceScope, returns: SaleReturn[] = []) {
@@ -305,7 +294,10 @@ export function createSalesRouter(db: Database, requireAuth: RequireAuth) {
     const note = text(body.note, "note", "note", 500, false);
     const heldId = optionalIdentifier(body.heldId, "heldId");
     const quoteId = text(body.quoteId, "quoteId", "reviewed quote", 64);
-    const fingerprint = hash({ cart, paymentMethod, customerName, note, heldId, quoteId });
+    // The reviewed quote is checked against the live cart below. It is deliberately not part
+    // of the fingerprint: an offline sale can be re-priced while syncing, and a replay after a
+    // lost response must still return the sale created by the first attempt.
+    const fingerprint = hash({ cart, paymentMethod, customerName, note, heldId });
     const { sale, created } = await runTransaction(async (session) => {
       const existing = await sales.findOne({ shopId: scope.shopId, requestId }, { session });
       if (existing) {
@@ -372,98 +364,81 @@ export function createSalesRouter(db: Database, requireAuth: RequireAuth) {
       location = await resolveLocation(db, scope, req.query.locationId);
       visibility.locationId = location._id;
     }
-    const matched = await sales.find({
-      ...visibility,
-      createdAt: { $gte: dayBoundary(from, zone, false), $lt: dayBoundary(to, zone, true) },
-    }).sort({ createdAt: 1, _id: 1 }).toArray();
-
     const seeCosts = costAllowed(scope);
     const currency = shop.currency ?? "INR";
-    const daily = new Map<string, { date: string; invoices: number; netSalesMinor: number; refundedMinor: number; costMinor: number }>();
-    const popular = new Map<string, { skuId: Id; skuCode: string; productName: string; quantityMilli: number; revenueMinor: number }>();
-    let grossSalesMinor = 0;
-    let discountMinor = 0;
-    let taxMinor = 0;
-    let netSalesMinor = 0;
-    let refundedMinor = 0;
-    let costOfGoodsMinor = 0;
-    let hasCostData = false;
-
-    const rows = matched.map((sale) => {
-      grossSalesMinor += sale.subtotalMinor;
-      discountMinor += sale.discountMinor;
-      taxMinor += sale.taxMinor;
-      netSalesMinor += sale.totalMinor;
-      refundedMinor += sale.refundedMinor;
-      const { hasCost: saleHasCost, costMinor: saleCostMinor } = saleCost(sale, seeCosts);
-      for (const item of sale.items) {
-        const key = item.skuId.toHexString();
-        const aggregate = popular.get(key) ?? {
-          skuId: item.skuId, skuCode: item.skuCode, productName: item.productName, quantityMilli: 0, revenueMinor: 0,
-        };
-        aggregate.quantityMilli += item.quantityMilli;
-        aggregate.revenueMinor += item.lineTotalMinor;
-        popular.set(key, aggregate);
-      }
-      if (saleHasCost) {
-        hasCostData = true;
-        costOfGoodsMinor += saleCostMinor;
-      }
-      const date = dateFormatter(zone).format(sale.createdAt);
-      const day = daily.get(date) ?? { date, invoices: 0, netSalesMinor: 0, refundedMinor: 0, costMinor: 0 };
-      day.invoices += 1;
-      day.netSalesMinor += sale.totalMinor;
-      day.refundedMinor += sale.refundedMinor;
-      day.costMinor += saleCostMinor;
-      daily.set(date, day);
-      return {
-        _id: sale._id, date, invoiceNumber: sale.invoiceNumber, location: sale.locationName,
-        customer: sale.customerName, customerName: sale.customerName, paymentMethod: sale.paymentMethod,
-        subtotalMinor: sale.subtotalMinor, discountMinor: sale.discountMinor,
-        taxMinor: sale.taxMinor, totalMinor: sale.totalMinor,
-        ...(seeCosts && saleHasCost ? { costMinor: saleCostMinor, marginMinor: sale.totalMinor - saleCostMinor } : {}),
-        status: sale.returnStatus,
-      };
-    });
-
-    const costVisible = seeCosts && hasCostData;
-    const totals = {
-      invoices: matched.length,
-      grossSalesMinor, netSalesMinor, refundedMinor, discountMinor, taxMinor,
-      costOfGoodsMinor: costVisible ? costOfGoodsMinor : null,
-      grossMarginMinor: costVisible ? netSalesMinor - costOfGoodsMinor : null,
-      averageSaleMinor: matched.length ? Math.round(netSalesMinor / matched.length) : 0,
-      hasCostData: costVisible,
+    const matchFilter: Filter<Sale> = {
+      ...visibility,
+      createdAt: { $gte: dayBoundary(from, zone, false), $lt: dayBoundary(to, zone, true) },
     };
-    const popularProducts = [...popular.values()]
-      .sort((a, b) => b.quantityMilli - a.quantityMilli || b.revenueMinor - a.revenueMinor)
-      .slice(0, 10)
-      .map(({ quantityMilli, ...entry }) => ({ ...entry, unitsSold: toUnits(quantityMilli) }));
-    const salesByDay = [...daily.values()]
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map(({ costMinor, ...day }) => ({
-        ...day, ...(costVisible ? { grossMarginMinor: day.netSalesMinor - costMinor } : {}),
-      }));
+
+    const itemCostExpr = {
+      $trunc: {
+        $divide: [
+          { $add: [{ $multiply: ["$$item.costPriceMinor", "$$item.quantityMilli"] }, 500] },
+          1000,
+        ],
+      },
+    };
+    const costedItemsExpr = {
+      $filter: {
+        input: "$items",
+        as: "item",
+        cond: { $gte: ["$$item.costPriceMinor", 0] },
+      },
+    };
 
     if (format === "csv") {
+      const csvRows = await sales.aggregate<{
+        date: string;
+        invoiceNumber: string;
+        locationName: string;
+        customerName: string;
+        paymentMethod: Payment;
+        subtotalMinor: number;
+        discountMinor: number;
+        taxMinor: number;
+        totalMinor: number;
+        returnStatus: Sale["returnStatus"];
+        hasCost?: boolean;
+        costMinor?: number;
+      }>([
+        { $match: matchFilter },
+        { $sort: { createdAt: 1, _id: 1 } },
+        {
+          $project: {
+            _id: 0,
+            date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: zone } },
+            invoiceNumber: 1,
+            locationName: 1,
+            customerName: 1,
+            paymentMethod: 1,
+            subtotalMinor: 1,
+            discountMinor: 1,
+            taxMinor: 1,
+            totalMinor: 1,
+            returnStatus: 1,
+            ...(seeCosts && {
+              hasCost: { $gt: [{ $size: costedItemsExpr }, 0] },
+              costMinor: { $sum: { $map: { input: costedItemsExpr, as: "item", in: itemCostExpr } } },
+            }),
+          },
+        },
+      ]).toArray();
       const header = [
         "date", "invoice_number", "location", "customer_name", "payment_method",
         "subtotal_minor", "discount_minor", "tax_minor", "total_minor",
         ...(seeCosts ? ["cost_minor", "margin_minor"] : []),
         "return_status",
       ];
-      const lines = matched.map((sale) => {
-        const { hasCost, costMinor: saleCostMinor } = saleCost(sale, seeCosts);
-        return [
-          dateFormatter(zone).format(sale.createdAt), sale.invoiceNumber, sale.locationName, sale.customerName,
-          sale.paymentMethod, sale.subtotalMinor, sale.discountMinor, sale.taxMinor, sale.totalMinor,
-          ...(seeCosts ? [
-            hasCost ? saleCostMinor : "",
-            hasCost ? sale.totalMinor - saleCostMinor : "",
-          ] : []),
-          sale.returnStatus,
-        ].map(csvField).join(",");
-      });
+      const lines = csvRows.map((sale) => [
+        sale.date, sale.invoiceNumber, sale.locationName, sale.customerName,
+        sale.paymentMethod, sale.subtotalMinor, sale.discountMinor, sale.taxMinor, sale.totalMinor,
+        ...(seeCosts ? [
+          sale.hasCost ? (sale.costMinor ?? 0) : "",
+          sale.hasCost ? sale.totalMinor - (sale.costMinor ?? 0) : "",
+        ] : []),
+        sale.returnStatus,
+      ].map(csvField).join(","));
       const fileFrom = dateFormatter(zone).format(dayBoundary(from, zone, false)).replaceAll("-", "");
       const fileTo = dateFormatter(zone).format(dayBoundary(to, zone, false)).replaceAll("-", "");
       const filename = `linkory-sales-report-${fileFrom}-to-${fileTo}.csv`;
@@ -474,6 +449,187 @@ export function createSalesRouter(db: Database, requireAuth: RequireAuth) {
       res.send([header, ...lines].join("\r\n"));
       return;
     }
+
+    type AggReport = {
+      totals: {
+        invoices: number;
+        grossSalesMinor: number;
+        netSalesMinor: number;
+        refundedMinor: number;
+        discountMinor: number;
+        taxMinor: number;
+        costOfGoodsMinor: number;
+        hasCostDataCount: number;
+      }[];
+      popularProducts: {
+        skuId: Id;
+        skuCode: string;
+        productName: string;
+        quantityMilli: number;
+        revenueMinor: number;
+      }[];
+      salesByDay: {
+        date: string;
+        invoices: number;
+        netSalesMinor: number;
+        refundedMinor: number;
+        costMinor: number;
+      }[];
+      rows: {
+        _id: Id;
+        date: string;
+        invoiceNumber: string;
+        location: string;
+        customer: string;
+        customerName: string;
+        paymentMethod: Payment;
+        subtotalMinor: number;
+        discountMinor: number;
+        taxMinor: number;
+        totalMinor: number;
+        hasCost?: boolean;
+        costMinor?: number;
+        status: Sale["returnStatus"];
+      }[];
+    };
+
+    const [aggregated] = await sales.aggregate<AggReport>([
+      { $match: matchFilter },
+      { $sort: { createdAt: 1, _id: 1 } },
+      {
+        $project: {
+          date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: zone } },
+          invoiceNumber: 1,
+          locationName: 1,
+          customerName: 1,
+          paymentMethod: 1,
+          subtotalMinor: 1,
+          discountMinor: 1,
+          taxMinor: 1,
+          totalMinor: 1,
+          refundedMinor: 1,
+          returnStatus: 1,
+          items: 1,
+          hasCost: seeCosts ? { $gt: [{ $size: costedItemsExpr }, 0] } : { $literal: false },
+          costMinor: seeCosts ? { $sum: { $map: { input: costedItemsExpr, as: "item", in: itemCostExpr } } } : { $literal: 0 },
+        },
+      },
+      {
+        $facet: {
+          totals: [
+            {
+              $group: {
+                _id: null,
+                invoices: { $sum: 1 },
+                grossSalesMinor: { $sum: "$subtotalMinor" },
+                netSalesMinor: { $sum: "$totalMinor" },
+                refundedMinor: { $sum: "$refundedMinor" },
+                discountMinor: { $sum: "$discountMinor" },
+                taxMinor: { $sum: "$taxMinor" },
+                costOfGoodsMinor: { $sum: "$costMinor" },
+                hasCostDataCount: { $sum: { $cond: ["$hasCost", 1, 0] } },
+              },
+            },
+          ],
+          popularProducts: [
+            { $unwind: "$items" },
+            {
+              $group: {
+                _id: "$items.skuId",
+                skuCode: { $first: "$items.skuCode" },
+                productName: { $first: "$items.productName" },
+                quantityMilli: { $sum: "$items.quantityMilli" },
+                revenueMinor: { $sum: "$items.lineTotalMinor" },
+              },
+            },
+            { $sort: { quantityMilli: -1, revenueMinor: -1 } },
+            { $limit: 10 },
+            {
+              $project: {
+                _id: 0,
+                skuId: "$_id",
+                skuCode: 1,
+                productName: 1,
+                quantityMilli: 1,
+                revenueMinor: 1,
+              },
+            },
+          ],
+          salesByDay: [
+            {
+              $group: {
+                _id: "$date",
+                invoices: { $sum: 1 },
+                netSalesMinor: { $sum: "$totalMinor" },
+                refundedMinor: { $sum: "$refundedMinor" },
+                costMinor: { $sum: "$costMinor" },
+              },
+            },
+            { $sort: { _id: 1 } },
+            {
+              $project: {
+                _id: 0,
+                date: "$_id",
+                invoices: 1,
+                netSalesMinor: 1,
+                refundedMinor: 1,
+                costMinor: 1,
+              },
+            },
+          ],
+          rows: [
+            {
+              $project: {
+                _id: 1,
+                date: 1,
+                invoiceNumber: 1,
+                location: "$locationName",
+                customer: "$customerName",
+                customerName: 1,
+                paymentMethod: 1,
+                subtotalMinor: 1,
+                discountMinor: 1,
+                taxMinor: 1,
+                totalMinor: 1,
+                hasCost: 1,
+                costMinor: 1,
+                status: "$returnStatus",
+              },
+            },
+          ],
+        },
+      },
+    ]).toArray();
+
+    const totalRow = aggregated?.totals[0];
+    const invoices = totalRow?.invoices ?? 0;
+    const netSalesMinor = totalRow?.netSalesMinor ?? 0;
+    const costOfGoodsMinor = totalRow?.costOfGoodsMinor ?? 0;
+    const costVisible = seeCosts && (totalRow?.hasCostDataCount ?? 0) > 0;
+    const totals = {
+      invoices,
+      grossSalesMinor: totalRow?.grossSalesMinor ?? 0,
+      netSalesMinor,
+      refundedMinor: totalRow?.refundedMinor ?? 0,
+      discountMinor: totalRow?.discountMinor ?? 0,
+      taxMinor: totalRow?.taxMinor ?? 0,
+      costOfGoodsMinor: costVisible ? costOfGoodsMinor : null,
+      grossMarginMinor: costVisible ? netSalesMinor - costOfGoodsMinor : null,
+      averageSaleMinor: invoices ? Math.round(netSalesMinor / invoices) : 0,
+      hasCostData: costVisible,
+    };
+    const popularProducts = (aggregated?.popularProducts ?? []).map(({ quantityMilli, ...entry }) => ({
+      ...entry,
+      unitsSold: toUnits(quantityMilli),
+    }));
+    const salesByDay = (aggregated?.salesByDay ?? []).map(({ costMinor, ...day }) => ({
+      ...day,
+      ...(costVisible ? { grossMarginMinor: day.netSalesMinor - costMinor } : {}),
+    }));
+    const rows = (aggregated?.rows ?? []).map(({ hasCost, costMinor, ...row }) => ({
+      ...row,
+      ...(seeCosts && hasCost ? { costMinor: costMinor ?? 0, marginMinor: row.totalMinor - (costMinor ?? 0) } : {}),
+    }));
 
     res.json({
       period: { from, to, timeZone: zone },
