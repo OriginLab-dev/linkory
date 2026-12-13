@@ -44,7 +44,7 @@ export function StockConflict({ items }: { items: StockIssue[] }) {
   if (!items.length) return null
   return (
     <section className="sale-alert" role="alert">
-      <h3>Stock changed</h3>
+      <h3>Stock changed. Review your cart.</h3>
       <ul>{items.map((item) => (
         <li key={item.skuId}><strong>{item.productName ?? item.skuCode ?? 'Unavailable item'}{item.productName && item.skuCode ? ` · ${item.skuCode}` : ''}</strong>
           {item.reason === 'unavailable' ? ' is no longer available.' : ` · requested ${item.requested}, available ${item.available}.`}

@@ -207,7 +207,7 @@ export function checkoutError(error: unknown, fallback: string) {
 }
 
 export function conflictItems(error: unknown) {
-  if (!(error instanceof AuthRequestError) || error.code !== 'STOCK_CHANGED') return []
+  if (!(error instanceof AuthRequestError) || (error.code !== 'STOCK_CHANGED' && error.code !== 'STOCK_CONFLICT')) return []
   const details = error.details as { items?: StockIssue[] } | undefined
   return details?.items ?? []
 }

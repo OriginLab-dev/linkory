@@ -12,11 +12,12 @@ export type PendingSaleLine = {
   productName: string
   variantLabel?: string
   unitPriceMinor: number
+  available?: number
   quantity: number
   discountMinor: number
 }
 
-export type PendingSaleStatus = 'pending' | 'syncing' | 'failed'
+export type PendingSaleStatus = 'pending' | 'syncing' | 'conflict' | 'failed'
 
 export type PendingSale = {
   requestId: string
@@ -58,7 +59,7 @@ function isPendingSale(value: unknown): value is PendingSale {
   const sale = value as Partial<PendingSale>
   return typeof sale.requestId === 'string' && typeof sale.locationId === 'string' &&
     Array.isArray(sale.items) && typeof sale.paymentMethod === 'string' &&
-    (sale.status === 'pending' || sale.status === 'syncing' || sale.status === 'failed')
+    (sale.status === 'pending' || sale.status === 'syncing' || sale.status === 'conflict' || sale.status === 'failed')
 }
 
 export function readQueue(key: string): PendingSale[] {
@@ -197,8 +198,8 @@ function scheduleRetry(key: string) {
 async function drainQueue(key: string) {
   if (!navigator.onLine) return
   for (const sale of readQueue(key)) {
-    // A failed sale waits for the cashier or the next manual retry instead of looping.
-    if (sale.status === 'failed') continue
+    // A conflict waits for the cashier to review the cart. A failed sale waits for a manual retry.
+    if (sale.status === 'conflict' || sale.status === 'failed') continue
     updatePendingSale(key, sale.requestId, { status: 'syncing', error: undefined, issues: [] })
     try {
       const invoice = await confirmSale(sale)
@@ -209,7 +210,7 @@ async function drainQueue(key: string) {
       const issues = conflictItems(error)
       if (issues.length) {
         updatePendingSale(key, sale.requestId, {
-          status: 'failed', issues,
+          status: 'conflict', issues,
           error: 'Stock changed. Review your cart before this sale can sync.',
         })
         notifyError('Stock changed. Review the affected offline sale.')

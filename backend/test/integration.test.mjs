@@ -86,6 +86,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
   const owner = await register("owner");
   const outsider = await register("outsider");
   const cashier = await worker(owner, "CASH", { pos: true, returns: true });
+  const cashier2 = await worker(owner, "CASH2", { pos: true });
   const inventory = await worker(owner, "STOCK", { receiveStock: true, adjustStock: true });
   const shop = { shopId: owner.shopId };
   const { data: workspace } = await owner.api("/workspace", 200);
@@ -138,20 +139,22 @@ test("inventory and checkout transactions on a MongoDB replica set", {
 
   await t.test("concurrent checkouts cannot oversell and request replay is idempotent", async () => {
     const cart = await checkout(cashier.api);
+    // Two devices signed in as different cashiers race for the same last unit.
     const results = await Promise.all([
       cashier.api("/workspace/sales", undefined, "POST", cart),
-      cashier.api("/workspace/sales", undefined, "POST", { ...cart, requestId: randomUUID() }),
+      cashier2.api("/workspace/sales", undefined, "POST", { ...cart, requestId: randomUUID() }),
     ]);
     assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
     sale = results.find((result) => result.status === 201).data;
+    const winnerApi = results[0].status === 201 ? cashier.api : cashier2.api;
     const winner = results[0].status === 201 ? cart.requestId : (await db.collection("sales").findOne({ _id: id(sale._id) })).requestId;
-    const replay = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
+    const replay = await winnerApi("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
     assert.equal(replay.data._id, sale._id);
     // An offline retry may re-price the cart before replaying, so the quote is checked against
     // live stock instead of being part of the request fingerprint.
-    const repriced = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner, quoteId: "a".repeat(64) });
+    const repriced = await winnerApi("/workspace/sales", 200, "POST", { ...cart, requestId: winner, quoteId: "a".repeat(64) });
     assert.equal(repriced.data._id, sale._id);
-    const changedCart = await cashier.api("/workspace/sales", 409, "POST", {
+    const changedCart = await winnerApi("/workspace/sales", 409, "POST", {
       ...cart, requestId: winner, items: [{ skuId: otherSkuId, quantity: 1 }],
     });
     assert.equal(changedCart.data.code, "REQUEST_CONFLICT");
@@ -235,6 +238,39 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.deepEqual(history.taxByRate, data.taxByRate);
     await cashier.api(`/workspace/sales/${ownerSale._id}`, 403);
     await outsider.api(`/workspace/sales/${ownerSale._id}`, 404);
+  });
+
+  await t.test("an offline sale that loses the last unit can be reviewed and resubmitted once", async () => {
+    await balances.updateOne(stockKey(otherSkuId), { $set: { quantityMilli: 2000, updatedAt: new Date() } }, { upsert: true });
+    const pendingItems = [{ skuId: otherSkuId, quantity: 2 }];
+    const pendingQuote = (await cashier.api("/workspace/sales/quote", 200, "POST", { locationId, items: pendingItems })).data;
+    const requestId = randomUUID();
+    // Another device takes one unit before the queued sale can sync.
+    const winnerItems = [{ skuId: otherSkuId, quantity: 1 }];
+    const winnerQuote = (await cashier2.api("/workspace/sales/quote", 200, "POST", { locationId, items: winnerItems })).data;
+    const win = await cashier2.api("/workspace/sales", 201, "POST", {
+      locationId, items: winnerItems, quoteId: winnerQuote.quoteId, requestId: randomUUID(), paymentMethod: "card",
+    });
+    assert.equal(await quantityInDb(otherSkuId), 1000);
+    const conflict = await cashier.api("/workspace/sales", 409, "POST", {
+      locationId, items: pendingItems, quoteId: pendingQuote.quoteId, requestId, paymentMethod: "cash",
+    });
+    assert.equal(conflict.data.code, "STOCK_CHANGED");
+    assert.deepEqual(
+      conflict.data.details.items.map(({ requested, available, reason }) => ({ requested, available, reason })),
+      [{ requested: 2, available: 1, reason: "short" }],
+    );
+    assert.equal(await db.collection("sales").countDocuments({ ...shop, requestId }), 0);
+    // The cashier reviews the cart, reduces the quantity, and resubmits with the same request ID.
+    const revisedItems = [{ skuId: otherSkuId, quantity: 1 }];
+    const revised = (await cashier.api("/workspace/sales/quote", 200, "POST", { locationId, items: revisedItems })).data;
+    const resubmit = await cashier.api("/workspace/sales", 201, "POST", {
+      locationId, items: revisedItems, quoteId: revised.quoteId, requestId, paymentMethod: "cash",
+    });
+    assert.match(resubmit.data.invoiceNumber, /^INV-\d{3,}$/);
+    assert.equal(resubmit.data.totalMinor, win.data.totalMinor);
+    assert.equal(await quantityInDb(otherSkuId), 0);
+    assert.equal(await db.collection("sales").countDocuments({ ...shop, requestId }), 1);
   });
 
   await t.test("keyset pages preserve filters, timestamp ties and tenant isolation", async () => {

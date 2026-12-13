@@ -802,4 +802,109 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     }
   });
 
+  await t.test("a conflicting offline sale can be reviewed and resubmitted with the same request ID", { timeout: 90_000 }, async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const salesPosts = [];
+    let stockAvailable = 2;
+    const stockIssue = (requested) => ({
+      code: "STOCK_CHANGED",
+      message: "Stock changed. Review the affected items before completing the sale.",
+      details: {
+        items: [{
+          skuId: "SKU1", skuCode: "SKU1", productName: "Test product",
+          requested, available: stockAvailable, reason: "short",
+        }],
+      },
+    });
+    const quoteFor = (quantity) => ({
+      quoteId: `quote-${quantity}`, currency: "INR", subtotalMinor: 12000 * quantity, discountMinor: 0,
+      taxMinor: 0, totalMinor: 12000 * quantity, taxMode: "inclusive", taxRateBps: 0,
+      items: [{ skuId: "SKU1", unitPriceMinor: 12000, lineTotalMinor: 12000 * quantity, quantity }],
+    });
+    const invoice = (quantity) => ({
+      _id: "123456789012345678901234", invoiceNumber: "INV-008", createdAt: "2026-12-13T10:00:00Z",
+      locationName: location.name, cashierName: "Test owner", paymentMethod: "cash", totalMinor: 12000 * quantity,
+      subtotalMinor: 12000 * quantity, discountMinor: 0, taxMinor: 0, taxMode: "inclusive", taxRateBps: 0,
+      customerName: "", note: "", refundedMinor: 0, returnStatus: "none", items: [], returns: [],
+      business: {
+        businessName: "Test shop", displayName: "Test shop", address: "", gstin: "",
+        currency: "INR", timeZone: "Asia/Kolkata", receiptFooter: "",
+      },
+    });
+    try {
+      await page.route("**/api/**", (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const respond = (json, status = 200) => route.fulfill({ json, status });
+        if (url.pathname === "/api/auth/me") return respond({
+          type: "workspace",
+          user: { id: "owner-1", fullName: "Test owner" },
+          shop: { id: "shop-1", displayName: "Test shop", shopCode: "TEST", locationCount: 1 },
+          membership: {
+            role: "owner", preset: "cashier",
+            permissions: { pos: true, adjustStock: true, viewReports: true, receiveStock: true, aiInsights: true },
+            assignedLocationIds: [location.id],
+          },
+        });
+        if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+        if (url.pathname === "/api/workspace/notifications") return respond({
+          alerts: [], count: 0, lowCount: 0, outCount: 0, transferCount: 0, limit: 100, hasMore: false, location,
+        });
+        if (url.pathname === "/api/workspace/skus/search") return respond({
+          skus: [{
+            _id: "SKU1", skuCode: "SKU1", productName: "Test product", category: "General",
+            unit: "piece", sellingPriceMinor: 12000, quantity: stockAvailable, reorderLevel: 1,
+          }],
+          categories: ["General"], hasMore: false,
+        });
+        if (url.pathname === "/api/workspace/sales/quote") {
+          const { quantity } = request.postDataJSON().items[0];
+          return quantity > stockAvailable ? respond(stockIssue(quantity), 409) : respond(quoteFor(quantity));
+        }
+        if (url.pathname === "/api/workspace/sales") {
+          const body = request.postDataJSON();
+          salesPosts.push(body);
+          if (body.items[0].quantity > stockAvailable) return respond(stockIssue(body.items[0].quantity), 409);
+          return respond(invoice(body.items[0].quantity), 201);
+        }
+        return respond({ message: "Unexpected route" }, 404);
+      });
+      await page.goto(origin + "/app/pos");
+      await page.getByRole("button", { name: "Add Test product, SKU1" }).click();
+      await page.getByRole("button", { name: "Add Test product, SKU1" }).click();
+      await page.getByRole("button", { name: "Review payment", disabled: false }).waitFor();
+
+      await page.context().setOffline(true);
+      await page.getByRole("button", { name: "Review payment" }).click();
+      await page.getByRole("button", { name: "Finalize offline" }).click();
+      const localId = (await page.getByText(/^LOCAL-/).textContent()).replace("LOCAL-", "");
+
+      // Another device buys one unit before this queued sale reaches the server.
+      stockAvailable = 1;
+      await page.context().setOffline(false);
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await page.getByText("Stock changed", { exact: true }).waitFor();
+      await page.getByText("Stock changed. Review your cart before this sale can sync.").waitFor();
+      assert.equal(await page.getByText("Sale complete").count(), 0);
+
+      await page.getByRole("button", { name: "Review cart" }).click();
+      await page.getByText("Reviewing offline sale").waitFor();
+      await page.getByText(/requested 2, available 1/).waitFor();
+      assert.equal(await page.getByRole("spinbutton", { name: "Quantity for SKU1" }).inputValue(), "2");
+
+      await page.getByRole("spinbutton", { name: "Quantity for SKU1" }).fill("1");
+      await page.getByRole("button", { name: "Review payment", disabled: false }).waitFor();
+      await page.getByRole("button", { name: "Review payment" }).click();
+      await page.getByRole("button", { name: "Complete sale" }).click();
+
+      await page.getByRole("heading", { name: "Sale complete" }).waitFor();
+      await page.getByText(/recorded for INV-008/).waitFor();
+      assert.equal(salesPosts.length, 1);
+      assert.equal(salesPosts[0].requestId, localId);
+      assert.equal(salesPosts[0].items[0].quantity, 1);
+    } finally {
+      await page.close();
+    }
+  });
+
 });

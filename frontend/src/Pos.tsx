@@ -7,7 +7,7 @@ import type { Workspace } from './auth'
 import { checkoutError, conflictItems, formatMoney, formatSaleDate, moneyInput, paymentNames, stableRequest } from './sales-client'
 import type { CatalogSku, Invoice, Payment, Quote, StockIssue } from './sales-client'
 import { SaleDialog, SaleTotals, SalesLoad, StockConflict } from './SalesUI'
-import { enqueuePendingSale, localInvoiceNumber, retryPendingSale, saleQueueKey, syncPendingSales, syncedEvent, useOnlineStatus, usePendingSales } from './offline-sales'
+import { enqueuePendingSale, localInvoiceNumber, removePendingSale, retryPendingSale, saleQueueKey, syncPendingSales, syncedEvent, useOnlineStatus, usePendingSales } from './offline-sales'
 import type { PendingSale, PendingSaleStatus, SyncedSale } from './offline-sales'
 import { notifySuccess } from './toast'
 import './Sales.css'
@@ -36,7 +36,7 @@ type HeldDetail = {
 type Draft = { cart: CartLine[]; cartDiscount: string; heldId?: string }
 
 const pendingStatusNames: Record<PendingSaleStatus, string> = {
-  pending: 'Pending sync', syncing: 'Syncing…', failed: 'Sync failed',
+  pending: 'Pending sync', syncing: 'Syncing…', conflict: 'Stock changed', failed: 'Sync failed',
 }
 
 function makeDraftId() {
@@ -88,6 +88,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
   const [retryingCheckout, setRetryingCheckout] = useState(false)
   const [completed, setCompleted] = useState<Invoice>()
   const [queued, setQueued] = useState<PendingSale>()
+  const [reviewing, setReviewing] = useState<PendingSale>()
   const [lastSynced, setLastSynced] = useState<Invoice>()
   const [quoteAttempt, setQuoteAttempt] = useState(0)
   const [quoteState, setQuoteState] = useState<{ key: string; quote?: Quote; error?: string; issues?: StockIssue[] }>()
@@ -233,6 +234,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
   function startNewSale() {
     setCompleted(undefined)
     setQueued(undefined)
+    setReviewing(undefined)
     confirmation.current = undefined
     setCustomerName('')
     setNote('')
@@ -256,14 +258,16 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
       const sale = pendingSaleDraft()
       enqueuePendingSale(queueKey, sale)
       clearCart()
+      setReviewing(undefined)
       setQueued(sale)
       setModal(undefined)
       return
     }
     if (!quote) return
     const checkout = { ...payload, paymentMethod: payment, customerName, note, quoteId: quote.quoteId, ...(heldId && { heldId }) }
-    confirmation.current = stableRequest(confirmation.current, checkout)
-    const requestId = confirmation.current.id
+    if (!reviewing) confirmation.current = stableRequest(confirmation.current, checkout)
+    // A reviewed offline sale keeps its request ID so a resubmit cannot create a second sale.
+    const requestId = reviewing?.requestId ?? confirmation.current!.id
     void run(async () => {
       let result
       try {
@@ -278,6 +282,8 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
       }
       setRetryingCheckout(false)
       setCompleted(result)
+      removePendingSale(queueKey, requestId)
+      setReviewing(undefined)
       clearCart()
       setModal(undefined)
       catalog.refresh()
@@ -290,17 +296,40 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
       skuId: line.skuId, skuCode: line.skuCode, productName: line.productName,
       ...(line.variantLabel && { variantLabel: line.variantLabel }),
       unitPriceMinor: quote?.items.find(({ skuId }) => skuId === line.skuId)?.unitPriceMinor ?? line.unitPriceMinor,
+      available: availableFor(line),
       quantity: Number(line.quantity), discountMinor: canDiscount ? moneyInput(line.discount) : 0,
     }))
     const subtotal = items.reduce((total, item) => total + Math.round(item.quantity * item.unitPriceMinor), 0)
     const itemDiscounts = items.reduce((total, item) => total + item.discountMinor, 0)
     return {
-      requestId: crypto.randomUUID(), locationId, locationName, items, discountMinor,
+      requestId: reviewing?.requestId ?? crypto.randomUUID(), locationId, locationName, items, discountMinor,
       paymentMethod: payment, customerName, note, ...(heldId && { heldId }),
       createdAt: new Date().toISOString(), currency: quote?.currency ?? 'INR',
       totalMinor: quote?.totalMinor ?? Math.max(0, subtotal - itemDiscounts - discountMinor),
       status: 'pending',
     }
+  }
+
+  /** Load a queued sale that needs a stock review back into the register. */
+  function reviewSale(sale: PendingSale) {
+    if (cart.length && !window.confirm('Replace the current cart with this offline sale?')) return
+    setDraft({
+      cart: sale.items.map((item) => ({
+        skuId: item.skuId, skuCode: item.skuCode, productName: item.productName,
+        ...(item.variantLabel && { variantLabel: item.variantLabel }),
+        unitPriceMinor: item.unitPriceMinor, available: item.available ?? item.quantity,
+        quantity: String(item.quantity),
+        discount: item.discountMinor ? String(item.discountMinor / 100) : '',
+      })),
+      cartDiscount: sale.discountMinor ? String(sale.discountMinor / 100) : '',
+      ...(sale.heldId && { heldId: sale.heldId }),
+    })
+    setPayment(sale.paymentMethod)
+    setCustomerName(sale.customerName)
+    setNote(sale.note)
+    setIssues(sale.issues ?? [])
+    setReviewing(sale)
+    setActionError('')
   }
 
   function scan(event: FormEvent<HTMLFormElement>) {
@@ -363,13 +392,20 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
   if (queued) return (
     <section className="sale-complete sale-pending workspace-card" aria-labelledby="sale-pending-title">
       <h2 id="sale-pending-title">Sale saved on this device</h2>
-      <p><strong>Pending sync</strong> · {formatMoney(queued.totalMinor, queued.currency)}</p>
+      <p role="status"><strong>{queuedEntry ? pendingStatusNames[queuedEntry.status] : 'Pending sync'}</strong> · {formatMoney(queued.totalMinor, queued.currency)}</p>
       <p className="sale-sku">{localInvoiceNumber(queued.requestId)}</p>
-      <p className="operation-notice" role="status">The real invoice number appears after the server confirms this sale. It stays on this device until then.</p>
+      <p className="operation-notice">The real invoice number appears after the server confirms this sale. It stays on this device until then.</p>
       {queuedEntry?.status === 'syncing' && <p className="sale-sku" role="status">Syncing…</p>}
+      {queuedEntry?.status === 'conflict' && <>
+        <p className="form-status" role="alert">{queuedEntry.error}</p>
+        <button type="button" className="button primary" onClick={() => { reviewSale(queuedEntry); setQueued(undefined) }}>Review cart</button>
+      </>}
       {queuedEntry?.status === 'failed' && <>
         <p className="form-status" role="alert">{queuedEntry.error}</p>
-        <button type="button" className="button" onClick={() => retryPendingSale(queueKey, queued.requestId)}>Retry sync</button>
+        <div className="sale-queue-actions">
+          <button type="button" className="button primary" onClick={() => { reviewSale(queuedEntry); setQueued(undefined) }}>Review cart</button>
+          <button type="button" className="button" onClick={() => retryPendingSale(queueKey, queued.requestId)}>Retry sync</button>
+        </div>
       </>}
       <div className="actions sale-actions">
         <button type="button" className="button primary" onClick={startNewSale}>Start new sale</button>
@@ -410,14 +446,19 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
           {pendingSales.map((sale) => <li key={sale.requestId}>
             <div className="sale-cart-heading">
               <strong>{localInvoiceNumber(sale.requestId)}</strong>
-              <span className={`stock-badge ${sale.status === 'failed' ? 'out' : sale.status === 'syncing' ? 'low' : 'in_stock'}`}>{pendingStatusNames[sale.status]}</span>
+              <span className={`stock-badge ${sale.status === 'conflict' || sale.status === 'failed' ? 'out' : sale.status === 'syncing' ? 'low' : 'in_stock'}`}>{pendingStatusNames[sale.status]}</span>
             </div>
             <p className="sale-sku">{formatMoney(sale.totalMinor, sale.currency)} · {sale.items.length} {sale.items.length === 1 ? 'item' : 'items'} · {sale.locationName}</p>
             {sale.error && <p className="form-status" role="alert">{sale.error}</p>}
-            {sale.status === 'failed' && <button type="button" className="button" onClick={() => retryPendingSale(queueKey, sale.requestId)}>Retry sync</button>}
+            {(sale.status === 'conflict' || sale.status === 'failed') && <div className="sale-queue-actions">
+              <button type="button" className="button" onClick={() => reviewSale(sale)}>Review cart</button>
+              {sale.status === 'failed' && <button type="button" className="button" onClick={() => retryPendingSale(queueKey, sale.requestId)}>Retry sync</button>}
+            </div>}
           </li>)}
         </ul>
-        <p className="sale-sku" role="status">{online ? 'These sales sync automatically.' : 'Offline — these sales will sync when you reconnect.'}</p>
+        <p className="sale-sku" role="status">{pendingSales.some(({ status }) => status === 'conflict')
+          ? 'Review the affected carts before these sales can sync.'
+          : online ? 'These sales sync automatically.' : 'Offline — these sales will sync when you reconnect.'}</p>
         {lastSynced && <p className="sale-sku" role="status">Last synced: {lastSynced.invoiceNumber}.</p>}
       </section>}
       <div className="sale-register">
@@ -460,6 +501,10 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
 
         <section className="workspace-card sale-cart" aria-labelledby="cart-title">
           <h2 id="cart-title">Current sale</h2>
+          {reviewing && <div className="sale-review" role="status">
+            <p>Reviewing offline sale {localInvoiceNumber(reviewing.requestId)}. Edit the cart, then finish the sale to resubmit it.</p>
+            <button type="button" className="button" onClick={() => setReviewing(undefined)}>Cancel review</button>
+          </div>}
           <p className="sale-sku">{cart.length} {cart.length === 1 ? 'item' : 'items'}{heldId ? ' · Resumed sale' : ''}</p>
           <StockConflict items={conflicts} />
           {!modal && actionError && <p className="form-status" role="alert">{actionError}</p>}
@@ -534,6 +579,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
             <div className="field"><label htmlFor="pos-sale-note">Note (optional)</label><textarea id="pos-sale-note" value={note} disabled={retryingCheckout} maxLength={500} rows={2} onChange={(event) => setNote(event.target.value)} /></div>
             <SaleTotals totals={quote} currency={currency} estimate={estimatedSubtotal} totalEstimate={estimatedTotal} />
             {!online && <p className="operation-notice" role="status">Finalize offline to save this sale on the device. Stock and the invoice number are confirmed when it syncs.</p>}
+            {online && actionPending && <p className="operation-notice" role="status">Pending confirmation — the sale is not complete until the server confirms it.</p>}
             {actionError && <p className="form-status" role="alert">{actionError}</p>}
             <div className="actions sale-actions"><button className="button" type="button" onClick={close} disabled={retryingCheckout}>Back to cart</button><button className="button primary" type="submit" disabled={!online ? !formValid : retryingCheckout || !quote}>{online ? retryingCheckout ? 'Retry confirmation' : actionPending ? 'Sending…' : 'Complete sale' : 'Finalize offline'}</button></div>
           </fieldset>
