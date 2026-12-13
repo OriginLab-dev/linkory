@@ -339,33 +339,35 @@ function WorkspaceShell({ session, data, path, onLocationAdded }: { session: Wor
       </header>
 
       <aside className="workspace-sidebar">
-        <button className="button workspace-menu-toggle" type="button" aria-expanded={navigationExpanded} aria-controls="workspace-navigation"
-          onClick={() => setNavigationExpanded((expanded) => !expanded)}>Workspace menu</button>
-        <nav id="workspace-navigation" aria-label="Workspace" data-expanded={navigationExpanded}>
-          <p className="workspace-nav-group">Workspace</p>
-          <a href="/app" aria-current={path === '/app' ? 'page' : undefined}><NavIcon name="overview" />Overview</a>
-          {canSell && <a href="/app/pos" aria-current={registerPage ? 'page' : undefined}><NavIcon name="pos" />Point of sale</a>}
-          {canSell && <a href="/app/sales" aria-current={salesPage ? 'page' : undefined}><NavIcon name="sales" />{isOwner ? 'Sales history' : 'My sales'}</a>}
-          {canReport && <a href="/app/reports" aria-current={reportsPage ? 'page' : undefined}><NavIcon name="activity" />{isOwner ? 'Reports' : 'My sales report'}</a>}
-          {canReconcile && <a href="/app/reconciliation" aria-current={reconciliationPage ? 'page' : undefined}><NavIcon name="counts" />Reconciliation</a>}
-          {canAI && <a href="/app/ai" aria-current={aiPage ? 'page' : undefined}><NavIcon name="ai" />AI Insights</a>}
-          <p className="workspace-nav-group">Inventory</p>
-          <a href="/app/products" aria-current={path.startsWith('/app/products') ? 'page' : undefined}><NavIcon name="products" />Products</a>
-          <a href="/app/stock" aria-current={path === '/app/stock' ? 'page' : undefined}><NavIcon name="stock" />Stock levels</a>
-          <a href="/app/movements" aria-current={path === '/app/movements' ? 'page' : undefined}><NavIcon name="movements" />Movements</a>
-          {canCount && <a href="/app/counts" aria-current={countsPage ? 'page' : undefined}><NavIcon name="counts" />Stock counts</a>}
-          {canReceive && <a href="/app/receipts" aria-current={path.startsWith('/app/receipts') ? 'page' : undefined}><NavIcon name="receipts" />Receive stock</a>}
-          {canReceive && <a href="/app/suppliers" aria-current={path.startsWith('/app/suppliers') ? 'page' : undefined}><NavIcon name="suppliers" />Suppliers</a>}
-          {(isOwner || (showBranches && (canBrowseBranches || canTransfer))) && <p className="workspace-nav-group">Management</p>}
-          {showBranches && canBrowseBranches && <a href="/app/branches" aria-current={branchesPage ? 'page' : undefined}><NavIcon name="branches" />Branches</a>}
-          {showBranches && canTransfer && <a href="/app/transfers" aria-current={transfersPage ? 'page' : undefined}><NavIcon name="transfers" />Transfers</a>}
-          {isOwner && <>
-            <a href="/app/team" aria-current={teamPage ? 'page' : undefined}><NavIcon name="team" />Team</a>
-            <a href="/app/activity" aria-current={activityPage ? 'page' : undefined}><NavIcon name="activity" />Activity log</a>
-            <a href="/app/settings" aria-current={settingsPage ? 'page' : undefined}><NavIcon name="settings" />Settings</a>
-          </>}
-        </nav>
-        <div className="workspace-user"><strong>{user.fullName}</strong><p>{isOwner ? 'Shop owner' : inventoryWorker ? 'Inventory staff' : 'Cashier'}</p></div>
+        <div className="workspace-sidebar-inner">
+          <button className="button workspace-menu-toggle" type="button" aria-expanded={navigationExpanded} aria-controls="workspace-navigation"
+            onClick={() => setNavigationExpanded((expanded) => !expanded)}>Workspace menu</button>
+          <nav id="workspace-navigation" aria-label="Workspace" data-expanded={navigationExpanded}>
+            <p className="workspace-nav-group">Workspace</p>
+            <a href="/app" aria-current={path === '/app' ? 'page' : undefined}><NavIcon name="overview" />Overview</a>
+            {canSell && <a href="/app/pos" aria-current={registerPage ? 'page' : undefined}><NavIcon name="pos" />Point of sale</a>}
+            {canSell && <a href="/app/sales" aria-current={salesPage ? 'page' : undefined}><NavIcon name="sales" />{isOwner ? 'Sales history' : 'My sales'}</a>}
+            {canReport && <a href="/app/reports" aria-current={reportsPage ? 'page' : undefined}><NavIcon name="activity" />{isOwner ? 'Reports' : 'My sales report'}</a>}
+            {canReconcile && <a href="/app/reconciliation" aria-current={reconciliationPage ? 'page' : undefined}><NavIcon name="counts" />Reconciliation</a>}
+            {canAI && <a href="/app/ai" aria-current={aiPage ? 'page' : undefined}><NavIcon name="ai" />AI Insights</a>}
+            <p className="workspace-nav-group">Inventory</p>
+            <a href="/app/products" aria-current={path.startsWith('/app/products') ? 'page' : undefined}><NavIcon name="products" />Products</a>
+            <a href="/app/stock" aria-current={path === '/app/stock' ? 'page' : undefined}><NavIcon name="stock" />Stock levels</a>
+            <a href="/app/movements" aria-current={path === '/app/movements' ? 'page' : undefined}><NavIcon name="movements" />Movements</a>
+            {canCount && <a href="/app/counts" aria-current={countsPage ? 'page' : undefined}><NavIcon name="counts" />Stock counts</a>}
+            {canReceive && <a href="/app/receipts" aria-current={path.startsWith('/app/receipts') ? 'page' : undefined}><NavIcon name="receipts" />Receive stock</a>}
+            {canReceive && <a href="/app/suppliers" aria-current={path.startsWith('/app/suppliers') ? 'page' : undefined}><NavIcon name="suppliers" />Suppliers</a>}
+            {(isOwner || (showBranches && (canBrowseBranches || canTransfer))) && <p className="workspace-nav-group">Management</p>}
+            {showBranches && canBrowseBranches && <a href="/app/branches" aria-current={branchesPage ? 'page' : undefined}><NavIcon name="branches" />Branches</a>}
+            {showBranches && canTransfer && <a href="/app/transfers" aria-current={transfersPage ? 'page' : undefined}><NavIcon name="transfers" />Transfers</a>}
+            {isOwner && <>
+              <a href="/app/team" aria-current={teamPage ? 'page' : undefined}><NavIcon name="team" />Team</a>
+              <a href="/app/activity" aria-current={activityPage ? 'page' : undefined}><NavIcon name="activity" />Activity log</a>
+              <a href="/app/settings" aria-current={settingsPage ? 'page' : undefined}><NavIcon name="settings" />Settings</a>
+            </>}
+          </nav>
+          <div className="workspace-user"><strong>{user.fullName}</strong><p>{isOwner ? 'Shop owner' : inventoryWorker ? 'Inventory staff' : 'Cashier'}</p></div>
+        </div>
       </aside>
 
       <main className="workspace-main" id="workspace-content" tabIndex={-1} key={path}>

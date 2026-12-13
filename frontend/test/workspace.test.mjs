@@ -92,6 +92,10 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
         });
       }
       if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+      if (url.pathname === "/api/workspace/settings") return respond({
+        profile: { businessName: "Test shop", displayName: "Test shop", shopCode: "TEST", currency: "INR" },
+        recovery: { email: "owner@example.test", verified: true },
+      });
       if (url.pathname === "/api/workspace/notifications") {
         const summary = url.searchParams.has("summary");
         const transfers = url.searchParams.get("includeTransfers") === "true";
@@ -267,6 +271,41 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
       await page.goForward();
       await page.getByRole("link", { name: "CNT-001" }).waitFor();
       assert.equal(new URL(page.url()).pathname, "/app/counts");
+    } finally {
+      await page.close();
+    }
+  });
+
+  await t.test("the sidebar profile stays pinned to the viewport on the long settings page", async () => {
+    const { page } = await workspace(true, { owner: true, path: "/app/settings" });
+    try {
+      await page.getByRole("heading", { name: "Settings" }).waitFor();
+      await page.locator(".workspace-sidebar-inner").waitFor();
+      const layout = await page.evaluate(() => {
+        const inner = document.querySelector(".workspace-sidebar-inner");
+        const sidebar = document.querySelector(".workspace-sidebar");
+        const nav = document.querySelector(".workspace-sidebar nav").getBoundingClientRect();
+        const user = document.querySelector(".workspace-user").getBoundingClientRect();
+        return {
+          viewport: window.innerHeight,
+          documentHeight: document.documentElement.scrollHeight,
+          position: getComputedStyle(inner).position,
+          innerHeight: Math.round(inner.getBoundingClientRect().height),
+          sidebarHeight: Math.round(sidebar.getBoundingClientRect().height),
+          gap: Math.round(user.top - nav.bottom),
+        };
+      });
+      assert.ok(layout.documentHeight > layout.viewport, "settings page should be taller than the viewport");
+      assert.equal(layout.position, "sticky");
+      assert.ok(layout.innerHeight <= layout.viewport, `sidebar content is capped at the viewport: ${layout.innerHeight}`);
+      assert.ok(layout.sidebarHeight > layout.innerHeight, "sidebar column still spans the page");
+      assert.equal(layout.gap, 0, "no empty space between the menu and the profile");
+      await page.evaluate(() => window.scrollTo(0, 400));
+      assert.equal(
+        await page.locator(".workspace-sidebar-inner").evaluate((el) => Math.round(el.getBoundingClientRect().top)),
+        0,
+        "sidebar stays pinned while the page scrolls",
+      );
     } finally {
       await page.close();
     }
