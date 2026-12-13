@@ -741,7 +741,7 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
     const ctx = await prepareQuestionContext(scope, req.body);
     const controller = new AbortController();
     let closed = false;
-    req.on("close", () => {
+    res.on("close", () => {
       if (!res.writableEnded) {
         closed = true;
         controller.abort();

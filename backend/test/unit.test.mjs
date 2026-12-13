@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import http from "node:http";
 import { test } from "node:test";
 import express from "express";
 import mongoose from "mongoose";
@@ -18,6 +19,7 @@ import {
   validateDecodedImage,
 } from "../dist/product-photos.js";
 import { createCatalogRouter } from "../dist/catalog.js";
+import { createAIRouter } from "../dist/ai.js";
 import { authErrorHandler } from "../dist/workspace-auth.js";
 import {
   generateFallbackSummary,
@@ -653,4 +655,135 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
   currentActor = { shopId: shopB, role: "owner" };
   const crossShopGet = await fetch(`${base}/products/${activeProductId.toHexString()}/photo`, { redirect: "manual" });
   assert.equal(crossShopGet.status, 404);
+});
+
+test("AI streaming endpoint emits figures and verified done events without premature request-close abort", async (t) => {
+  const shopId = new mongoose.Types.ObjectId();
+  const userId = new mongoose.Types.ObjectId();
+  const membershipId = new mongoose.Types.ObjectId();
+  const locationId = new mongoose.Types.ObjectId();
+  const skuId = new mongoose.Types.ObjectId();
+
+  const provider = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              headline: "All locations recorded 150 INR net sales across 1 invoice from 2026-12-07 to 2026-12-13.",
+              insights: [
+                "Sample Item (SAMPLE-1) sold 2 units for 150 INR.",
+                "Average sale was 150 INR.",
+              ],
+              suggestedAction: "Review the Sales report.",
+            }),
+          },
+        }],
+      }));
+    }, 30);
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+
+  const saved = { key: process.env.NVIDIA_API_KEY, base: process.env.NVIDIA_BASE_URL, model: process.env.NVIDIA_MODEL };
+  process.env.NVIDIA_API_KEY = "test-stream-key";
+  process.env.NVIDIA_BASE_URL = `http://127.0.0.1:${provider.address().port}/v1`;
+  delete process.env.NVIDIA_MODEL;
+  t.after(async () => {
+    if (saved.key === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = saved.key;
+    if (saved.base === undefined) delete process.env.NVIDIA_BASE_URL;
+    else process.env.NVIDIA_BASE_URL = saved.base;
+    if (saved.model === undefined) delete process.env.NVIDIA_MODEL;
+    else process.env.NVIDIA_MODEL = saved.model;
+    await new Promise((resolve) => provider.close(resolve));
+  });
+
+  let aggCalls = 0;
+  const mockDb = {
+    collection(name) {
+      if (name === "aiCache" || name === "aiShopUsage" || name === "aiFeedback") {
+        return {
+          createIndex: async () => "ok",
+          findOne: async () => null,
+          replaceOne: async () => ({ acknowledged: true }),
+          findOneAndUpdate: async () => ({ _id: "k", count: 1, expiresAt: new Date(Date.now() + 60_000) }),
+          updateOne: async () => ({ acknowledged: true }),
+        };
+      }
+      if (name === "aiUsage") {
+        return {
+          findOneAndUpdate: async () => ({ _id: "k", count: 1, expiresAt: new Date(Date.now() + 60_000) }),
+          updateOne: async () => ({ acknowledged: true }),
+        };
+      }
+      if (name === "shops") {
+        return { findOne: async () => ({ _id: shopId, displayName: "Shop", currency: "INR", timeZone: "Asia/Kolkata" }) };
+      }
+      if (name === "locations") {
+        return { findOne: async () => ({ _id: locationId, shopId, name: "Main", isMain: true }) };
+      }
+      if (name === "sales") {
+        return {
+          aggregate: (pipeline) => ({
+            toArray: async () => {
+              if (pipeline.some((stage) => "$facet" in stage)) {
+                aggCalls += 1;
+                if (aggCalls === 1) {
+                  return [{
+                    totals: [{ invoices: 1, grossSalesMinor: 15000, discountMinor: 0, taxMinor: 0, netSalesMinor: 15000, refundedMinor: 0 }],
+                    costs: [],
+                    popular: [{ _id: skuId, productName: "Sample Item", skuCode: "SAMPLE-1", quantityMilli: 2000, revenueMinor: 15000 }],
+                    busiestDay: [{ _id: "2026-12-13", invoices: 1, netSalesMinor: 15000 }],
+                    dailyTrend: [{ _id: "2026-12-13", invoices: 1, netSalesMinor: 15000 }],
+                    busiestHour: [{ _id: 14, netSalesMinor: 15000 }],
+                    paymentMix: [{ _id: "cash", invoices: 1, amountMinor: 15000 }],
+                    branches: [{ _id: locationId, locationName: "Main", invoices: 1, netSalesMinor: 15000 }],
+                  }];
+                }
+                return [{ totals: [], costs: [], popular: [], busiestDay: [], dailyTrend: [], busiestHour: [], paymentMix: [], branches: [] }];
+              }
+              return [];
+            },
+          }),
+        };
+      }
+      if (name === "inventoryBalances" || name === "skus" || name === "products") {
+        return { find: () => ({ toArray: async () => [] }) };
+      }
+      return {};
+    },
+  };
+
+  const requireAuth = () => (_req, res, next) => {
+    res.locals.workspace = {
+      userId,
+      membershipId,
+      shopId,
+      role: "owner",
+      permissions: { aiInsights: true, viewCosts: true },
+      assignedLocationIds: [locationId],
+    };
+    next();
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use("/workspace", await createAIRouter(mockDb, requireAuth));
+  app.use(authErrorHandler);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/workspace/ai/ask/stream`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ question: "Summarize sales", period: "custom", from: "2026-12-07", to: "2026-12-13" }),
+  });
+  assert.equal(res.status, 200);
+  const sseText = await res.text();
+  assert.match(sseText, /event: figures/);
+  assert.match(sseText, /event: done/);
+  assert.match(sseText, /150 INR/);
 });
