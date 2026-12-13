@@ -664,9 +664,12 @@ test("AI streaming endpoint emits figures and verified done events without prema
   const locationId = new mongoose.Types.ObjectId();
   const skuId = new mongoose.Types.ObjectId();
 
+  let providerStatus = 200;
+  let providerCalls = 0;
   const provider = http.createServer((_req, res) => {
+    providerCalls += 1;
     setTimeout(() => {
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(providerStatus, { "content-type": "application/json" });
       res.end(JSON.stringify({
         choices: [{
           message: {
@@ -701,6 +704,7 @@ test("AI streaming endpoint emits figures and verified done events without prema
   });
 
   let aggCalls = 0;
+  let previousOnly = false;
   const mockDb = {
     collection(name) {
       if (name === "aiCache" || name === "aiShopUsage" || name === "aiFeedback") {
@@ -729,8 +733,8 @@ test("AI streaming endpoint emits figures and verified done events without prema
           aggregate: (pipeline) => ({
             toArray: async () => {
               if (pipeline.some((stage) => "$facet" in stage)) {
-                aggCalls += 1;
-                if (aggCalls === 1) {
+                const isCurrentPeriod = aggCalls++ % 2 === 0;
+                if (isCurrentPeriod !== previousOnly) {
                   return [{
                     totals: [{ invoices: 1, grossSalesMinor: 15000, discountMinor: 0, taxMinor: 0, netSalesMinor: 15000, refundedMinor: 0 }],
                     costs: [],
@@ -776,14 +780,41 @@ test("AI streaming endpoint emits figures and verified done events without prema
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
-  const res = await fetch(`http://127.0.0.1:${server.address().port}/workspace/ai/ask/stream`, {
+  const ask = (path = "/stream") => fetch(`http://127.0.0.1:${server.address().port}/workspace/ai/ask${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ question: "Summarize sales", period: "custom", from: "2026-12-07", to: "2026-12-13" }),
   });
+  const res = await ask();
   assert.equal(res.status, 200);
   const sseText = await res.text();
   assert.match(sseText, /event: figures/);
   assert.match(sseText, /event: done/);
   assert.match(sseText, /150 INR/);
+  assert.match(sseText, /"fallback":false/);
+
+  await t.test("a provider outage still returns a prior-period comparison", async () => {
+    previousOnly = true;
+    providerStatus = 503;
+    const response = await ask("");
+    assert.equal(response.status, 200);
+    const answer = await response.json();
+    assert.equal(answer.fallback, true);
+    assert.equal(answer.figures.current.invoices, 0);
+    assert.equal(answer.figures.previous.netSales, 150);
+    assert.match(answer.answer, /100% versus the prior period/);
+  });
+
+  await t.test("the stream completes with verified figures when no provider key is configured", async () => {
+    previousOnly = false;
+    delete process.env.NVIDIA_API_KEY;
+    const callsBefore = providerCalls;
+    const response = await ask();
+    assert.equal(response.status, 200);
+    const events = await response.text();
+    assert.match(events, /event: done\ndata: .*"fallback":true/);
+    assert.match(events, /150 INR/);
+    assert.doesNotMatch(events, /event: error/);
+    assert.equal(providerCalls, callsBefore);
+  });
 });

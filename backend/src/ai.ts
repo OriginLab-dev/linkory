@@ -90,10 +90,6 @@ export const PROMPT_VERSION = "2026-12-phase9-v1";
 // Must stay character-for-character identical to summaryQuestion in frontend/src/AI.tsx.
 export const summaryQuestion = "Summarize this week. Mention the top sellers, the busiest day and time, the sales change versus last week, and any fast sellers below reorder level.";
 
-function unavailable() {
-  return new AuthError(503, "AI_UNAVAILABLE", "AI insights are temporarily unavailable. Try again later.");
-}
-
 const retryableProviderStatuses = new Set([500, 502, 503, 504]);
 
 export function isRetryableProviderStatus(status: number) {
@@ -411,8 +407,6 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
     const period: Period = { from, to, timeZone: zone };
     const resultScope: Scope = { locationId: scopeLocationId, locationName, userScoped: scope.role === "worker" };
     const hasData = current.invoices > 0 || previous.invoices > 0 || inventory.fastSellersBelowReorder.length > 0;
-    const canFallback = current.invoices > 0 || inventory.fastSellersBelowReorder.length > 0;
-
     const figures = buildFigures({
       currency,
       zone,
@@ -441,7 +435,6 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
       resultScope,
       sources,
       hasData,
-      canFallback,
       figures,
     };
   }
@@ -622,8 +615,21 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
       };
     }
 
+    const answerId = randomUUID();
+    const fallbackSummary = () => generateFallbackSummary({
+      figures: ctx.figures,
+      seeCosts: ctx.seeCosts,
+      locationName: ctx.locationName,
+      scopeRole: scope.role,
+      period: ctx.period,
+      scope: ctx.resultScope,
+      sources: ctx.sources,
+      answerId,
+      promptVersion: PROMPT_VERSION,
+    });
+
     const apiKey = process.env.NVIDIA_API_KEY?.trim();
-    if (!apiKey) throw unavailable();
+    if (!apiKey) return fallbackSummary();
     const baseUrl = (process.env.NVIDIA_BASE_URL?.trim() || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
     const model = process.env.NVIDIA_MODEL?.trim() || defaultModel;
 
@@ -651,8 +657,6 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
 
     const isSummary = ctx.question === summaryQuestion && ctx.history.length === 0;
     const reservation = await reserveBothLimits(scope, ctx.today, isSummary);
-    const answerId = randomUUID();
-
     try {
       const { content, toolResults } = await runProviderConversation({
         scope,
@@ -674,23 +678,7 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
       });
 
       const structured = parseAndValidateStructuredResponse(content);
-      if (!structured) {
-        await reservation.releaseBoth();
-        if (ctx.canFallback) {
-          return generateFallbackSummary({
-            figures: ctx.figures,
-            seeCosts: ctx.seeCosts,
-            locationName: ctx.locationName,
-            scopeRole: scope.role,
-            period: ctx.period,
-            scope: ctx.resultScope,
-            sources: ctx.sources,
-            answerId,
-            promptVersion: PROMPT_VERSION,
-          });
-        }
-        throw unavailable();
-      }
+      if (!structured) throw new ProviderError(false);
 
       const verified = verifyAndFormatAnswer(structured, ctx.figures, toolResults, ctx.locationName);
       const value: Answer = {
@@ -711,21 +699,8 @@ export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
       if (error instanceof ProviderError && error.cancelled) {
         throw error;
       }
-      if (ctx.canFallback && !(error instanceof AuthError && error.code === "AI_DAILY_LIMIT")) {
-        return generateFallbackSummary({
-          figures: ctx.figures,
-          seeCosts: ctx.seeCosts,
-          locationName: ctx.locationName,
-          scopeRole: scope.role,
-          period: ctx.period,
-          scope: ctx.resultScope,
-          sources: ctx.sources,
-          answerId,
-          promptVersion: PROMPT_VERSION,
-        });
-      }
       if (error instanceof AuthError) throw error;
-      throw unavailable();
+      return fallbackSummary();
     }
   }
 

@@ -881,12 +881,14 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       assert.equal(prompts.length - before, expectedCalls, `${mode} retry policy`);
       assert.equal(await counter("ask"), 0, `${mode} failures refund the reservation`);
     }
-    // When only prior-period data exists (current invoices === 0), neither AI nor a useful fallback exists -> 503.
+    // Prior-period data still supports a verified comparison when the provider is unavailable.
     failure = "error";
-    const noFallback = await owner.api("/workspace/ai/ask", 503, "POST", {
-      ...request, from: "2024-03-09", to: "2024-03-09", question: "No current data fallback check",
+    const previousOnly = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, from: "2024-03-09", to: "2024-03-09", question: "Compare with the prior period",
     });
-    assert.equal(noFallback.data.code, "AI_UNAVAILABLE");
+    assert.equal(previousOnly.data.fallback, true);
+    assert.equal(previousOnly.data.figures.current.invoices, 0);
+    assert.ok(previousOnly.data.figures.previous.invoices > 0);
     assert.equal(await counter("ask"), 0);
 
     failure = "";
@@ -950,10 +952,12 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(prompts.length, callsBeforeRace + 1, "only the allowed request reaches the provider");
 
     delete process.env.NVIDIA_API_KEY;
-    const { data: unavailableAnswer } = await owner.api("/workspace/ai/ask", 503, "POST", {
+    const { data: unconfiguredAnswer } = await owner.api("/workspace/ai/ask", 200, "POST", {
       ...request, question: "What is my net sales?",
     });
-    assert.equal(unavailableAnswer.code, "AI_UNAVAILABLE");
+    assert.equal(unconfiguredAnswer.fallback, true);
+    assert.match(unconfiguredAnswer.answer, /150 INR/);
+    assert.equal(await counter("ask"), 10);
   });
 
   await t.test("AI answers are cached in the shared collection", async () => {
