@@ -474,6 +474,8 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
   const activeProductId = new mongoose.Types.ObjectId();
   const archivedProductId = new mongoose.Types.ObjectId();
   const uploadRecords = [];
+  const activeLocId = new mongoose.Types.ObjectId();
+  const noPhotoProductId = new mongoose.Types.ObjectId();
   const productDocs = [
     {
       _id: activeProductId,
@@ -481,10 +483,20 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
       name: "Active Product",
       category: "Test",
       unit: "piece",
-      hasVariants: false,
+      hasVariants: true,
       isArchived: false,
       photo: { key: `shops/${shopA.toHexString()}/products/${activeProductId.toHexString()}/pic.png`, versionId: "ver-1" },
-      updatedAt: new Date(),
+      updatedAt: new Date("2026-12-13T00:00:00.000Z"),
+    },
+    {
+      _id: noPhotoProductId,
+      shopId: shopA,
+      name: "Plain Item",
+      category: "Test",
+      unit: "piece",
+      hasVariants: false,
+      isArchived: false,
+      updatedAt: new Date("2026-12-13T00:00:00.000Z"),
     },
     {
       _id: archivedProductId,
@@ -495,8 +507,13 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
       hasVariants: false,
       isArchived: true,
       photo: { key: `shops/${shopA.toHexString()}/products/${archivedProductId.toHexString()}/pic.png`, versionId: "ver-2" },
-      updatedAt: new Date(),
+      updatedAt: new Date("2026-12-13T00:00:00.000Z"),
     },
+  ];
+  const skuRows = [
+    { _id: new mongoose.Types.ObjectId(), shopId: shopA, productId: activeProductId, skuCode: "ACT-S", variantLabel: "Small", sellingPriceMinor: 1000, reorderLevel: 1, isArchived: false, product: productDocs[0] },
+    { _id: new mongoose.Types.ObjectId(), shopId: shopA, productId: activeProductId, skuCode: "ACT-L", variantLabel: "Large", sellingPriceMinor: 1500, reorderLevel: 1, isArchived: false, product: productDocs[0] },
+    { _id: new mongoose.Types.ObjectId(), shopId: shopA, productId: noPhotoProductId, skuCode: "PLAIN-1", sellingPriceMinor: 500, reorderLevel: 1, isArchived: false, product: productDocs[1] },
   ];
 
   const mockDb = {
@@ -506,6 +523,21 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
           insertOne: async (doc) => { uploadRecords.push(doc); return { insertedId: doc._id }; },
         };
       }
+      if (name === "locations") {
+        return {
+          findOne: async () => ({ _id: activeLocId, shopId: shopA, name: "Main", isMain: true }),
+        };
+      }
+      if (name === "inventoryBalances") {
+        return {
+          find: () => ({ toArray: async () => [] }),
+        };
+      }
+      if (name === "skus") {
+        return {
+          aggregate: () => ({ toArray: async () => skuRows }),
+        };
+      }
       if (name === "products") {
         return {
           findOne: async (filter) => productDocs.find((p) =>
@@ -513,6 +545,7 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
             p.shopId.equals(filter.shopId) &&
             (filter.isArchived === undefined || p.isArchived === filter.isArchived),
           ) ?? null,
+          distinct: async () => ["Test"],
         };
       }
       return {};
@@ -530,8 +563,8 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
       membershipId: new mongoose.Types.ObjectId(),
       shopId: currentActor.shopId,
       role: currentActor.role,
-      permissions: {},
-      assignedLocationIds: [],
+      permissions: { pos: true },
+      assignedLocationIds: [activeLocId],
     };
     next();
   };
@@ -604,6 +637,18 @@ test("Product photos: upload grant and authenticated photo serving enforce shop,
   assert.equal(workerActiveGet.status, 302);
   const workerArchivedGet = await fetch(`${base}/products/${archivedProductId.toHexString()}/photo`, { redirect: "manual" });
   assert.equal(workerArchivedGet.status, 404);
+
+  // POS /skus/search returns parent photoUrl on every variant (and null when no photo) for both cashiers and owners.
+  for (const role of ["worker", "owner"]) {
+    currentActor = { shopId: shopA, role };
+    const searchRes = await fetch(`${base}/skus/search`);
+    assert.equal(searchRes.status, 200);
+    const searchJson = await searchRes.json();
+    const expectedUrl = `/api/workspace/products/${activeProductId.toHexString()}/photo?v=ver-1`;
+    assert.equal(searchJson.skus.find((s) => s.skuCode === "ACT-S").photoUrl, expectedUrl);
+    assert.equal(searchJson.skus.find((s) => s.skuCode === "ACT-L").photoUrl, expectedUrl);
+    assert.equal(searchJson.skus.find((s) => s.skuCode === "PLAIN-1").photoUrl, null);
+  }
 
   currentActor = { shopId: shopB, role: "owner" };
   const crossShopGet = await fetch(`${base}/products/${activeProductId.toHexString()}/photo`, { redirect: "manual" });

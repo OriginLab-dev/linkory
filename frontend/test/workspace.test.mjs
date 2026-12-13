@@ -1234,4 +1234,179 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     }
   });
 
+  await t.test("POS catalog cards show lazy-loaded product and variant photos, icon fallback, search, barcode scan, and cart on desktop and mobile", { timeout: 90_000 }, async () => {
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const pngBuffer = Buffer.from(pngBase64, "base64");
+    let role = "owner";
+    const allSkus = [
+      {
+        _id: "SKU-VAR-S",
+        skuCode: "TEA-S",
+        productName: "Masala Chai",
+        variantLabel: "Small",
+        category: "Tea",
+        unit: "cup",
+        photoUrl: "/api/workspace/products/prod-tea/photo?v=1",
+        sellingPriceMinor: 3000,
+        quantity: 10,
+        reorderLevel: 2,
+      },
+      {
+        _id: "SKU-VAR-L",
+        skuCode: "TEA-L",
+        productName: "Masala Chai",
+        variantLabel: "Large",
+        category: "Tea",
+        unit: "cup",
+        photoUrl: "/api/workspace/products/prod-tea/photo?v=1",
+        sellingPriceMinor: 5000,
+        quantity: 8,
+        reorderLevel: 2,
+      },
+      {
+        _id: "SKU-NO-PHOTO",
+        skuCode: "WATER-1",
+        productName: "Mineral Water",
+        category: "Water",
+        unit: "bottle",
+        photoUrl: null,
+        sellingPriceMinor: 2000,
+        quantity: 15,
+        reorderLevel: 3,
+      },
+      {
+        _id: "SKU-BROKEN-PHOTO",
+        skuCode: "COOKIE-1",
+        productName: "Butter Cookie",
+        category: "Snacks",
+        unit: "pack",
+        photoUrl: "/api/workspace/products/prod-broken/photo?v=1",
+        sellingPriceMinor: 4000,
+        quantity: 6,
+        reorderLevel: 1,
+      },
+    ];
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    try {
+      await page.route("**/api/**", async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const respond = (json, status = 200) => route.fulfill({ json, status });
+        if (url.pathname === "/api/auth/me") {
+          return respond({
+            type: "workspace",
+            user: { id: "user-1", fullName: role === "owner" ? "Test owner" : "Cashier" },
+            shop: { id: "shop-1", displayName: "Test shop", locationCount: 1 },
+            membership: {
+              role,
+              permissions: { pos: true },
+              assignedLocationIds: [location.id],
+            },
+          });
+        }
+        if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+        if (url.pathname === "/api/workspace/notifications") {
+          return respond({ alerts: [], count: 0, lowCount: 0, outCount: 0, transferCount: 0, limit: 100, hasMore: false, location });
+        }
+        if (url.pathname === "/api/workspace/products/prod-tea/photo") {
+          return route.fulfill({ status: 200, contentType: "image/png", body: pngBuffer });
+        }
+        if (url.pathname === "/api/workspace/products/prod-broken/photo") {
+          return route.fulfill({ status: 404, body: "Missing" });
+        }
+        if (url.pathname === "/api/workspace/skus/search") {
+          const q = (url.searchParams.get("q") ?? "").toLowerCase();
+          const mode = url.searchParams.get("mode");
+          const filtered = mode === "barcode"
+            ? allSkus.filter((s) => s.skuCode === "WATER-1" && q === "890123")
+            : q
+              ? allSkus.filter((s) => s.productName.toLowerCase().includes(q) || s.skuCode.toLowerCase().includes(q))
+              : allSkus;
+          return respond({
+            location,
+            categories: ["Tea", "Water", "Snacks"],
+            skus: filtered,
+            hasMore: false,
+          });
+        }
+        if (url.pathname === "/api/workspace/sales/quote") {
+          const body = request.postDataJSON();
+          const totalMinor = body.items.reduce((sum, i) => {
+            const sku = allSkus.find((s) => s._id === i.skuId);
+            return sum + (sku?.sellingPriceMinor ?? 0) * i.quantity;
+          }, 0);
+          return respond({
+            quoteId: "pos-quote-1",
+            currency: "INR",
+            subtotalMinor: totalMinor,
+            discountMinor: 0,
+            taxMinor: 0,
+            totalMinor,
+            taxMode: "inclusive",
+            taxRateBps: 0,
+            items: body.items.map((i) => {
+              const sku = allSkus.find((s) => s._id === i.skuId);
+              return { skuId: i.skuId, unitPriceMinor: sku?.sellingPriceMinor ?? 0, lineTotalMinor: (sku?.sellingPriceMinor ?? 0) * i.quantity, quantity: i.quantity };
+            }),
+          });
+        }
+        return respond({ message: "Unexpected route" }, 404);
+      });
+
+      for (const currentRole of ["owner", "worker"]) {
+        role = currentRole;
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.goto(origin + "/app/pos");
+        await page.getByRole("button", { name: "Add Masala Chai, TEA-S" }).waitFor();
+
+        // Variants share parent product photo with alt="" and loading="lazy".
+        const smallCard = page.locator("article.sale-product").filter({ hasText: "TEA-S" });
+        const largeCard = page.locator("article.sale-product").filter({ hasText: "TEA-L" });
+        const smallImg = smallCard.locator(".sale-product-icon img");
+        const largeImg = largeCard.locator(".sale-product-icon img");
+        await smallImg.waitFor();
+        await largeImg.waitFor();
+        assert.equal(await smallImg.getAttribute("alt"), "");
+        assert.equal(await smallImg.getAttribute("loading"), "lazy");
+        assert.equal(await smallImg.getAttribute("src"), "/api/workspace/products/prod-tea/photo?v=1");
+        assert.equal(await largeImg.getAttribute("src"), "/api/workspace/products/prod-tea/photo?v=1");
+        const box = await smallCard.locator(".sale-product-icon").boundingBox();
+        assert.equal(box.width, 32);
+        assert.equal(box.height, 32);
+
+        // Missing photo shows fallback SVG icon; broken photo falls back to SVG icon after onError.
+        const noPhotoCard = page.locator("article.sale-product").filter({ hasText: "WATER-1" });
+        assert.equal(await noPhotoCard.locator(".sale-product-icon img").count(), 0);
+        assert.equal(await noPhotoCard.locator(".sale-product-icon svg").count(), 1);
+
+        const brokenCard = page.locator("article.sale-product").filter({ hasText: "COOKIE-1" });
+        await brokenCard.locator(".sale-product-icon svg").waitFor();
+        assert.equal(await brokenCard.locator(".sale-product-icon img").count(), 0);
+        await audit(page, "#workspace-content", 1440);
+      }
+
+      // Search, barcode scan, and add-to-cart still work cleanly.
+      await page.getByLabel("Search products, SKU, or barcode").fill("Masala");
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      assert.equal(await page.locator("article.sale-product").count(), 2);
+      await page.getByRole("button", { name: "Add Masala Chai, TEA-S" }).click();
+      await page.locator(".sale-cart").getByText(/TEA-S ·/).waitFor();
+
+      await page.getByRole("button", { name: "Scan barcode" }).click();
+      await page.getByRole("textbox", { name: "Barcode" }).fill("890123");
+      await page.getByRole("button", { name: "Add scanned item" }).click();
+      await page.locator(".sale-cart").getByText(/WATER-1 ·/).waitFor();
+
+      // Mobile layout check at 375px.
+      await page.setViewportSize({ width: 375, height: 900 });
+      await page.getByLabel("Search products, SKU, or barcode").fill("");
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await page.locator("article.sale-product").first().waitFor();
+      await audit(page, "#workspace-content", 375);
+    } finally {
+      await page.close();
+    }
+  });
+
 });

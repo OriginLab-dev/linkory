@@ -1229,10 +1229,18 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     });
     assert.equal(ownerPhoto.status, 302);
     assert.match(ownerPhoto.headers.get("location"), /https:\/\/mock-b2\.test\/signed\//);
+    const cashierPhoto = await fetch(`${url}/workspace/products/${created.product._id}/photo`, {
+      headers: { cookie: cashier.api.cookie() }, redirect: "manual",
+    });
+    assert.equal(cashierPhoto.status, 302);
     const outsiderPhoto = await fetch(`${url}/workspace/products/${created.product._id}/photo`, {
       headers: { cookie: outsider.api.cookie() }, redirect: "manual",
     });
     assert.equal(outsiderPhoto.status, 404);
+
+    // POS /skus/search includes photoUrl for cashier and owner.
+    const { data: posBefore } = await cashier.api(`/workspace/skus/search?locationId=${locationId}&q=MUG-1`, 200);
+    assert.equal(posBefore.skus[0].photoUrl, created.product.photoUrl);
 
     // Omitting photo fields on PATCH preserves existing photo.
     await owner.api(`/workspace/products/${created.product._id}`, 200, "PATCH", { name: "Photo Mug Updated" });
@@ -1267,6 +1275,9 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     const replaced = await db.collection("products").findOne({ _id: id(created.product._id) });
     assert.notEqual(replaced.photo.key, storedProduct.photo.key);
     assert.ok(deletedPhotoVersions.some((d) => d.key === storedProduct.photo.key && d.versionId === storedProduct.photo.versionId));
+    const { data: posReplaced } = await owner.api(`/workspace/skus/search?locationId=${locationId}&q=MUG-1`, 200);
+    assert.notEqual(posReplaced.skus[0].photoUrl, created.product.photoUrl);
+    assert.match(posReplaced.skus[0].photoUrl, /v=/);
 
     // Explicit removePhoto clears photo and deletes old object by key and versionId.
     await owner.api(`/workspace/products/${created.product._id}`, 200, "PATCH", { removePhoto: true });
@@ -1274,6 +1285,8 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(removed.photo, undefined);
     assert.ok(deletedPhotoVersions.some((d) => d.key === replaced.photo.key && d.versionId === replaced.photo.versionId));
     await owner.api(`/workspace/products/${created.product._id}/photo`, 404);
+    const { data: posRemoved } = await owner.api(`/workspace/skus/search?locationId=${locationId}&q=MUG-1`, 200);
+    assert.equal(posRemoved.skus[0].photoUrl, null);
   });
 
 });

@@ -27,6 +27,7 @@ export type CatalogSku = {
   variantLabel?: string
   category: string
   unit: string
+  photoUrl?: string | null
   sellingPriceMinor: number
   quantity: number
   reorderLevel: number

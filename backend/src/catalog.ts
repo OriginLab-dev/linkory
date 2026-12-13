@@ -170,14 +170,19 @@ function hideCost(sku: Sku, allowed: boolean) {
   return visible;
 }
 
+function productPhotoUrl(product: { _id: Id; photo?: StoredProductPhoto; updatedAt: Date }): string | null {
+  if (!product.photo?.key) return null;
+  const cacheBust = product.photo.versionId || String(product.updatedAt.getTime());
+  return `/api/workspace/products/${product._id.toHexString()}/photo?v=${encodeURIComponent(cacheBust)}`;
+}
+
 function publicProduct<T extends { _id: Id; photo?: StoredProductPhoto; updatedAt: Date }>(product: T) {
   const { photo, ...visible } = product;
-  const hasPhoto = Boolean(photo?.key);
-  const cacheBust = photo?.versionId || String(product.updatedAt.getTime());
+  const photoUrl = productPhotoUrl(product);
   return {
     ...visible,
-    hasPhoto,
-    photoUrl: hasPhoto ? `/api/workspace/products/${product._id.toHexString()}/photo?v=${encodeURIComponent(cacheBust)}` : null,
+    hasPhoto: Boolean(photo?.key),
+    photoUrl,
   };
 }
 
@@ -650,6 +655,7 @@ export function createCatalogRouter(
       ...page,
       skus: rows.map(({ product, ...sku }) => ({
         ...hideCost(sku, costAllowed(scope)), productName: product.name, category: product.category, unit: product.unit,
+        photoUrl: productPhotoUrl(product),
         quantity: balancesBySku.get(sku._id.toString()) ?? 0, nameMatch: pattern?.test(product.name) ?? false,
       })),
     });

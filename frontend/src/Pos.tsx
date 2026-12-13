@@ -60,6 +60,12 @@ function SkuIcon() {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5m8 4.5v9" /></svg>
 }
 
+function SkuThumbnail({ photoUrl }: { photoUrl?: string | null }) {
+  const [failedUrl, setFailedUrl] = useState('')
+  if (!photoUrl || failedUrl === photoUrl) return <SkuIcon />
+  return <img src={photoUrl} alt="" loading="lazy" decoding="async" onError={() => setFailedUrl(photoUrl)} />
+}
+
 function ScanIcon() {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M3 4v16M7 4v16m3-16v16m4-16v16m4-16v16m3-16v16" /></svg>
 }
@@ -487,7 +493,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
               const inCart = Number(cart.find(({ skuId }) => skuId === sku._id)?.quantity || 0)
               return (
                 <article className="sale-product workspace-card" key={sku._id}>
-                  <div className="sale-product-top"><span className="sale-product-icon"><SkuIcon /></span><strong>{formatMoney(sku.sellingPriceMinor, currency)}</strong></div>
+                  <div className="sale-product-top"><span className="sale-product-icon"><SkuThumbnail photoUrl={sku.photoUrl} /></span><strong>{formatMoney(sku.sellingPriceMinor, currency)}</strong></div>
                   <h3>{sku.productName}{sku.variantLabel && <small>{sku.variantLabel}</small>}</h3>
                   <p className="sale-sku">{sku.skuCode} · {sku.unit}</p>
                   <span className={`stock-badge ${level}`}>{level === 'out' ? 'Out of stock' : level === 'low' ? 'Low stock' : 'In stock'} · {sku.quantity}</span>
