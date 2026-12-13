@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { Router } from "express";
-import type { Filter } from "mongodb";
+import type { Collection, Filter } from "mongodb";
 import { balanceMilli, toUnits } from "./inventory-units.js";
 import type { StockBalance } from "./inventory-units.js";
 import { roundMinor } from "./sales-money.js";
 import { dateFormatter, dayBoundary } from "./sales.js";
 import { AuthError } from "./workspace-auth.js";
 import type { RequireAuth, WorkspaceScope } from "./workspace-auth.js";
-import { costAllowed, invalid, record, resolveLocation, text } from "./workspace-data.js";
+import { costAllowed, invalid, isDuplicateKey, record, resolveLocation, text } from "./workspace-data.js";
 import type { Database, Id, LocationDocument } from "./workspace-data.js";
 
 type SaleItem = {
@@ -27,10 +27,17 @@ type Source = { label: string; url: string };
 type Answer = { answer: string; period: Period; scope: Scope; sources: Source[]; hasData: boolean };
 type Completion = { choices?: { message?: { content?: string } }[] };
 type Popular = { skuId: Id; productName: string; skuCode: string; quantityMilli: number; revenueMinor: number };
+type AIUsage = { _id: string; count: number; expiresAt: Date };
 
 const cache = new Map<string, { expires: number; value: Answer }>();
 const cacheLifetime = 5 * 60 * 1000;
 const maxRangeDays = 366;
+const questionDailyLimit = 10;
+const summaryDailyLimit = 30;
+const usageLifetime = 48 * 60 * 60 * 1000;
+const defaultModel = "nvidia/nemotron-3.5-lightning-30b-a3b";
+// Must stay character-for-character identical to summaryQuestion in frontend/src/AI.tsx.
+export const summaryQuestion = "Summarize this week. Mention the top sellers, the busiest day and time, the sales change versus last week, and any fast sellers below reorder level.";
 
 function addDays(value: string, days: number) {
   const date = new Date(value + "T00:00:00.000Z");
@@ -166,11 +173,47 @@ function writeCache(key: string, value: Answer) {
   cache.set(key, { expires: Date.now() + cacheLifetime, value });
 }
 
+function limitReached(label: string) {
+  return new AuthError(429, "AI_DAILY_LIMIT", `You have reached today's AI ${label} limit. Try again tomorrow.`);
+}
+
+// One atomic update keeps the daily counter accurate when requests arrive together. An existing
+// counter at the limit no longer matches the filter, so the upsert collides with its own _id and
+// MongoDB reports a duplicate key instead of inserting a second document. A collision on the very
+// first request of the day means another request inserted the counter first, so retry once against
+// that document; a second collision is a real limit.
+async function reserveUse(usage: Collection<AIUsage>, id: string, max: number, label: string) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const updated = await usage.findOneAndUpdate(
+        { _id: id, count: { $lt: max } },
+        { $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date(Date.now() + usageLifetime) } },
+        { upsert: true, returnDocument: "after" },
+      );
+      if (updated) return;
+      throw limitReached(label);
+    } catch (error) {
+      if (!isDuplicateKey(error)) throw error;
+      if (attempt > 0) throw limitReached(label);
+    }
+  }
+}
+
+// A refund must never replace the provider error the caller reports, so it stays silent.
+async function releaseUse(usage: Collection<AIUsage>, id: string) {
+  try {
+    await usage.updateOne({ _id: id, count: { $gt: 0 } }, { $inc: { count: -1 } });
+  } catch {
+    // The counter expires on its own; a failed refund cannot fail the request again.
+  }
+}
+
 export function createAIRouter(db: Database, requireAuth: RequireAuth) {
   const router = Router();
   const sales = db.collection<Sale>("sales");
   const shops = db.collection<Shop>("shops");
   const locations = db.collection<LocationDocument>("locations");
+  const aiUsage = db.collection<AIUsage>("aiUsage");
 
   router.post("/ai/ask", requireAuth({ anyPermission: ["aiInsights"] }), async (req, res) => {
     const scope: WorkspaceScope = res.locals.workspace;
@@ -249,6 +292,7 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
     const hasData = current.invoices > 0 || previous.invoices > 0 || lowStock.length > 0;
 
     if (!hasData) {
+      // Answered before any use is reserved, so an empty report never costs a daily use.
       const value: Answer = {
         answer: "No sales or stock data for this period. Try a different date range.",
         period, scope: resultScope, sources, hasData: false,
@@ -260,7 +304,7 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
     const apiKey = process.env.NVIDIA_API_KEY?.trim();
     if (!apiKey) throw unavailable();
     const baseUrl = (process.env.NVIDIA_BASE_URL?.trim() || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
-    const model = process.env.NVIDIA_MODEL?.trim() || "nvidia/nemotron-3.5-lightning-30b-a3b";
+    const model = process.env.NVIDIA_MODEL?.trim() || defaultModel;
     const cacheKey = createHash("sha256").update(JSON.stringify({
       shopId: scope.shopId.toHexString(), role: scope.role, userId: scope.userId.toHexString(),
       membershipId: scope.membershipId.toHexString(), locationId: scopeLocationId,
@@ -273,6 +317,14 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
       res.json(cached);
       return;
     }
+
+    // Cached answers return above, so only a real provider call reserves a use. The key is the
+    // user, the shop-local day (already derived from the shop time zone) and the request category.
+    const isSummary = question === summaryQuestion;
+    const category = isSummary ? "summary" : "ask";
+    const usageId = `${scope.userId.toHexString()}:${today}:${category}`;
+    await reserveUse(aiUsage, usageId, isSummary ? summaryDailyLimit : questionDailyLimit,
+      isSummary ? "summary" : "question");
 
     const figures = {
       currency, timeZone: zone,
@@ -327,9 +379,9 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
       ...sources.map((source) => `${source.label}: ${source.url}`),
     ].join("\n");
 
-    let response: Response;
+    let content: string;
     try {
-      response = await fetch(`${baseUrl}/chat/completions`, {
+      const response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -341,19 +393,24 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
           temperature: 0.3,
           max_tokens: 400,
           stream: false,
+          // Nemotron can spend the entire output budget on reasoning.
+          ...(model === defaultModel && { chat_template_kwargs: { enable_thinking: false } }),
         }),
         signal: AbortSignal.timeout(15_000),
       });
-    } catch {
-      throw unavailable();
+      if (!response.ok) throw unavailable();
+      const payload = await response.json().catch(() => undefined) as Completion | undefined;
+      const answer = payload?.choices?.[0]?.message?.content?.trim();
+      if (!answer) throw unavailable();
+      content = answer;
+    } catch (error) {
+      // Single refund site: every failed provider call after a successful reservation is free.
+      await releaseUse(aiUsage, usageId);
+      throw error;
     }
-    if (!response.ok) throw unavailable();
-    const payload = await response.json().catch(() => undefined) as Completion | undefined;
-    const answer = payload?.choices?.[0]?.message?.content?.trim();
-    if (!answer) throw unavailable();
 
     const value: Answer = {
-      answer: answer.slice(0, 4000),
+      answer: content.slice(0, 4000),
       period, scope: resultScope, sources, hasData: true,
     };
     writeCache(cacheKey, value);

@@ -173,6 +173,9 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
         if (notAvailable) return respond({
           code: "AI_UNAVAILABLE", message: "AI insights are temporarily unavailable. Try again later.",
         }, 503);
+        if (/daily limit/i.test(body.question)) return respond({
+          code: "AI_DAILY_LIMIT", message: "You have reached today's AI question limit. Try again tomorrow.",
+        }, 429);
         const empty = /empty period/i.test(body.question);
         return respond({
           answer: empty ? "No sales or stock data for this period. Try a different date range." : `Answer: ${body.question}`,
@@ -479,6 +482,11 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
       await ownerPage.getByRole("button", { name: "Ask Linkory AI" }).click();
       await ownerPage.getByRole("region", { name: "AI answer" })
         .getByText("No sales or stock data for this period. Try a different date range.").waitFor();
+      await ownerPage.getByLabel("Your question").fill("daily limit reached");
+      await ownerPage.getByRole("button", { name: "Ask Linkory AI" }).click();
+      await ownerPage.getByText("You have reached today's AI question limit. Try again tomorrow.").waitFor();
+      assert.equal(await ownerPage.getByRole("button", { name: "Try again" }).count(), 0,
+        "a daily limit offers no pointless retry");
     } finally {
       await ownerPage.close();
     }

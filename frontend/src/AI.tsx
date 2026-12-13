@@ -29,6 +29,7 @@ function useAsk() {
   const [answer, setAnswer] = useState<AIAnswer>()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const [limited, setLimited] = useState('')
   const [unavailable, setUnavailable] = useState(false)
   const [forbidden, setForbidden] = useState(false)
   const serial = useRef(0)
@@ -37,6 +38,7 @@ function useAsk() {
     const id = ++serial.current
     setPending(true)
     setError('')
+    setLimited('')
     setUnavailable(false)
     setForbidden(false)
     setAnswer(undefined)
@@ -50,11 +52,12 @@ function useAsk() {
       setPending(false)
       if (cause instanceof AuthRequestError && cause.status === 403) setForbidden(true)
       else if (cause instanceof AuthRequestError && cause.status === 503) setUnavailable(true)
+      else if (cause instanceof AuthRequestError && cause.code === 'AI_DAILY_LIMIT') setLimited(cause.message)
       else setError(cause instanceof Error ? cause.message : 'AI insights could not be loaded.')
     }
   }
 
-  return { answer, pending, error, unavailable, forbidden, ask }
+  return { answer, pending, error, limited, unavailable, forbidden, ask }
 }
 
 type AskState = ReturnType<typeof useAsk>
@@ -85,6 +88,7 @@ function AskStatus({ state, onRetry }: { state: AskState; onRetry: () => void })
     <p className="form-status" role="alert">AI insights are temporarily unavailable. Try again later.</p>
     <button className="button" type="button" onClick={onRetry}>Try again</button>
   </div>
+  if (state.limited) return <p className="form-status" role="alert">{state.limited}</p>
   if (state.error) return <div>
     <p className="form-status" role="alert">{state.error}</p>
     <button className="button" type="button" onClick={onRetry}>Try again</button>
@@ -118,6 +122,7 @@ export function AIPage({ session, locationId }: {
 
   useEffect(() => {
     if (!allowed || invalidRange || summaryKey === summaryScopeKey) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- records the scope that was requested, not derived state
     setSummaryKey(summaryScopeKey)
     void summary.ask(summaryRequest)
     // The summary reloads when the active branch or selected period changes.

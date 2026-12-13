@@ -28,6 +28,7 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
     initializeReconciliationIndexes(db),
     locations.createIndex({ shopId: 1, name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } }),
     db.collection("auditEvents").createIndex({ shopId: 1, createdAt: -1, _id: -1 }),
+    db.collection("aiUsage").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
   const router = Router();
   const allowWrite = createRateLimiter({ windowMs: 60_000, limit: 300 });

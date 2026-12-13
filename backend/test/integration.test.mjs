@@ -627,11 +627,22 @@ test("inventory and checkout transactions on a MongoDB replica set", {
 
     const prompts = [];
     let summary = "Owner summary: AI-SKU led sales.";
+    let failure = "";
     const provider = http.createServer((req, res) => {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
       req.on("end", () => {
         try { prompts.push(JSON.parse(raw)); } catch { prompts.push(undefined); }
+        if (failure === "error") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "upstream failed" }));
+          return;
+        }
+        if (failure === "bad-json") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("not json");
+          return;
+        }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ choices: [{ message: { content: summary } }] }));
       });
@@ -643,7 +654,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     };
     process.env.NVIDIA_API_KEY = "test-key";
     process.env.NVIDIA_BASE_URL = `http://127.0.0.1:${provider.address().port}/v1`;
-    process.env.NVIDIA_MODEL = "test-model";
+    delete process.env.NVIDIA_MODEL;
     t.after(async () => {
       if (saved.key === undefined) delete process.env.NVIDIA_API_KEY;
       else process.env.NVIDIA_API_KEY = saved.key;
@@ -665,6 +676,8 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(ownerAnswer.scope.locationId, locationId);
     assert.ok(ownerAnswer.sources.some(({ label, url }) => label === "Sales report" && url.includes("/app/reports?")));
     assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].model, "nvidia/nemotron-3.5-lightning-30b-a3b");
+    assert.deepEqual(prompts[0].chat_template_kwargs, { enable_thinking: false });
     const ownerPrompt = prompts[0].messages[1].content;
     assert.match(ownerPrompt, /"invoices": 2/);
     assert.match(ownerPrompt, /"netSales": 150/);
@@ -698,6 +711,102 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(emptyAnswer.hasData, false);
     assert.equal(emptyAnswer.answer, "No sales or stock data for this period. Try a different date range.");
     assert.equal(prompts.length, beforeEmpty, "no-data answers do not call the model");
+
+    // Daily limits are per user, per shop-local day and per category. Clear the counters so the
+    // numbers below describe only this block.
+    const usage = db.collection("aiUsage");
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const ask = (question) => owner.api("/workspace/ai/ask", 200, "POST", { ...request, question });
+    const counter = async (category) =>
+      (await usage.find({}).toArray()).find((doc) => doc._id.endsWith(`:${category}`))?.count ?? 0;
+    assert.ok((await usage.indexes()).some((index) => index.key.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "aiUsage is cleaned up through a TTL index");
+    await usage.deleteMany({});
+
+    // Ten typed questions are allowed; the eleventh is refused with the documented error.
+    for (let index = 1; index <= 10; index += 1) await ask(`Limit check ${index}: what sold best?`);
+    const limited = await owner.api("/workspace/ai/ask", 429, "POST", {
+      ...request, question: "Limit check 11: what sold best?",
+    });
+    assert.equal(limited.data.code, "AI_DAILY_LIMIT");
+    assert.match(limited.data.message, /question/);
+    assert.equal(await counter("ask"), 10);
+
+    // A cached answer is served even at the limit, so it neither counts nor is charged.
+    const cachedCalls = prompts.length;
+    await ask("Limit check 1: what sold best?");
+    assert.equal(prompts.length, cachedCalls, "the repeated question is served from cache");
+    assert.equal(await counter("ask"), 10);
+
+    // An empty report is answered before a use is reserved, so it is free even at the limit.
+    const emptyAtLimit = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, question: "Limit check: any sales?", from: "2020-01-01", to: "2020-01-01",
+    });
+    assert.equal(emptyAtLimit.data.hasData, false);
+    assert.equal(await counter("ask"), 10);
+
+    const [usageDoc] = await usage.find({}).toArray();
+    assert.match(usageDoc._id, new RegExp(`^[a-f0-9]{24}:${today}:(ask|summary)$`));
+    const hoursToExpiry = (usageDoc.expiresAt.getTime() - Date.now()) / 3_600_000;
+    assert.ok(hoursToExpiry > 47 && hoursToExpiry < 49, `counters expire after about 48 hours: ${hoursToExpiry}`);
+
+    // Provider failures refund the reservation: an error status, an unreadable body and a blank
+    // answer all cost nothing, and the question is not cached so a retry can charge exactly once.
+    await usage.deleteMany({});
+    for (const mode of ["error", "bad-json"]) {
+      failure = mode;
+      const failed = await owner.api("/workspace/ai/ask", 503, "POST", {
+        ...request, question: `Refund check (${mode}): what sold best?`,
+      });
+      assert.equal(failed.data.code, "AI_UNAVAILABLE");
+      assert.equal(await counter("ask"), 0, `${mode} failures refund the reservation`);
+    }
+    failure = "";
+    const ownerSummary = summary;
+    summary = "";
+    await owner.api("/workspace/ai/ask", 503, "POST", { ...request, question: "Refund check: blank answer" });
+    summary = ownerSummary;
+    assert.equal(await counter("ask"), 0, "a blank completion refunds the reservation");
+    await ask("Refund check: blank answer");
+    assert.equal(await counter("ask"), 1, "the retry of a refunded question charges once");
+
+    // Automatic summaries have their own allowance of thirty per day.
+    const summaryQuestion = "Summarize this week. Mention the top sellers, the busiest day and time, "
+      + "the sales change versus last week, and any fast sellers below reorder level.";
+    const dayOffset = (days) => new Date(Date.UTC(2024, 2, 8 + days)).toISOString().slice(0, 10);
+    await usage.deleteMany({});
+    await ask("Questions still work next to summaries");
+    assert.equal(await counter("ask"), 1);
+    for (let index = 0; index < 30; index += 1) {
+      await owner.api("/workspace/ai/ask", 200, "POST", { ...request, question: summaryQuestion, to: dayOffset(index) });
+    }
+    assert.equal(await counter("summary"), 30);
+    assert.equal(await counter("ask"), 1, "summaries do not touch the question counter");
+    const summaryLimited = await owner.api("/workspace/ai/ask", 429, "POST", {
+      ...request, question: summaryQuestion, to: dayOffset(30),
+    });
+    assert.equal(summaryLimited.data.code, "AI_DAILY_LIMIT");
+    assert.match(summaryLimited.data.message, /summary/);
+
+    // Two requests racing for the first use of the day both succeed instead of colliding on the
+    // counter insert.
+    await usage.deleteMany({});
+    const opening = await Promise.all([1, 2].map((index) =>
+      owner.api("/workspace/ai/ask", undefined, "POST", { ...request, question: `Opening race ${index}: what sold best?` })));
+    assert.deepEqual(opening.map((result) => result.status), [200, 200]);
+    assert.equal(await counter("ask"), 2, "the first-day counter insert is shared, not double counted");
+
+    // Two requests racing for the last use: exactly one is reserved and reaches the provider.
+    await usage.deleteMany({});
+    for (let index = 1; index <= 9; index += 1) await ask(`Race check ${index}: what sold best?`);
+    assert.equal(await counter("ask"), 9);
+    const callsBeforeRace = prompts.length;
+    const race = await Promise.all([10, 11].map((index) =>
+      owner.api("/workspace/ai/ask", undefined, "POST", { ...request, question: `Race check ${index}: what sold best?` })));
+    assert.deepEqual(race.map((result) => result.status).sort(), [200, 429]);
+    assert.equal(race.find((result) => result.status === 429).data.code, "AI_DAILY_LIMIT");
+    assert.equal(await counter("ask"), 10);
+    assert.equal(prompts.length, callsBeforeRace + 1, "only the allowed request reaches the provider");
 
     delete process.env.NVIDIA_API_KEY;
     const { data: unavailableAnswer } = await owner.api("/workspace/ai/ask", 503, "POST", {

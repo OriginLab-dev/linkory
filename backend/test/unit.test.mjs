@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import mongoose from "mongoose";
+import { summaryQuestion } from "../dist/ai.js";
 import { balanceMilli, bsonMilli, movementQuantities, receiptQuantities } from "../dist/inventory-units.js";
 import { createAccountMailer } from "../dist/account-mail.js";
 import { milliQuantity, roundMinor, sumMinor } from "../dist/sales-money.js";
@@ -70,4 +72,11 @@ test("cursors use both the timestamp and the ID and validate untrusted input", (
   });
   assert.throws(() => pageKeys("bad", newest), { code: "cursor" });
   assert.throws(() => pageSize("101", 100), { code: "pageSize" });
+});
+
+test("the automatic summary question matches the frontend character-for-character", () => {
+  const source = readFileSync(new URL("../../frontend/src/AI.tsx", import.meta.url), "utf8");
+  const literal = /const summaryQuestion = '([^']*)'/.exec(source)?.[1];
+  assert.equal(literal, summaryQuestion);
+  assert.ok(!literal.includes("'"), "the summary question must stay a single-quoted literal");
 });
