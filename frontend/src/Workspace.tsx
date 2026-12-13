@@ -16,6 +16,7 @@ import { notifyError, notifySuccess } from './toast'
 import { navigate } from './router'
 import { TransfersPage } from './StockTransfers'
 import { CountsPage } from './StockCounts'
+import { saleQueueKey, useOfflineSync } from './offline-sales'
 import './Workspace.css'
 
 type Location = { id: string; name: string; isMain: boolean }
@@ -257,6 +258,7 @@ function CheckoutSettings({ profile }: { profile: Settings['profile'] }) {
 
 function WorkspaceShell({ session, data, path, onLocationAdded }: { session: Workspace; data: WorkspaceData; path: string; onLocationAdded: (location: Location) => void }) {
   const { shop, user, membership } = session
+  useOfflineSync(saleQueueKey(session))
   const isOwner = membership.role === 'owner'
   const canReceive = isOwner || membership.permissions.receiveStock === true
   const canSell = membership.permissions.pos === true

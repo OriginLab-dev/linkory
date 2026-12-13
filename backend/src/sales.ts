@@ -305,7 +305,10 @@ export function createSalesRouter(db: Database, requireAuth: RequireAuth) {
     const note = text(body.note, "note", "note", 500, false);
     const heldId = optionalIdentifier(body.heldId, "heldId");
     const quoteId = text(body.quoteId, "quoteId", "reviewed quote", 64);
-    const fingerprint = hash({ cart, paymentMethod, customerName, note, heldId, quoteId });
+    // The reviewed quote is checked against the live cart below. It is deliberately not part
+    // of the fingerprint: an offline sale can be re-priced while syncing, and a replay after a
+    // lost response must still return the sale created by the first attempt.
+    const fingerprint = hash({ cart, paymentMethod, customerName, note, heldId });
     const { sale, created } = await runTransaction(async (session) => {
       const existing = await sales.findOne({ shopId: scope.shopId, requestId }, { session });
       if (existing) {

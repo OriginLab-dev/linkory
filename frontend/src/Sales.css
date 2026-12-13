@@ -1,5 +1,10 @@
 .sale-page { display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere; }
 .sale-offline { padding: 10px 12px; border: 1px solid #dfbd80; background: #fff1d4; color: #854d0e; border-radius: 8px; font-weight: 600; }
+.sale-pending { background: #fff8e6; border-color: #dfbd80; max-width: 680px; }
+.sale-pending h2 { color: #92400e; }
+.sale-queue-list { display: grid; gap: 10px; list-style: none; margin: 8px 0; padding: 0; }
+.sale-queue-list > li { border-top: 1px solid #e5e7eb; display: grid; gap: 6px; padding-top: 10px; }
+.sale-queue-list > li:first-child { border-top: 0; padding-top: 0; }
 .sale-page > *, .sale-register > *, .sale-invoice-grid > * { min-width: 0; }
 .sale-register-tools, .sale-cart-heading, .sale-product-top {
   display: flex;

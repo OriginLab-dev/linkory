@@ -714,4 +714,92 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     await page.getByRole("link", { name: /Test shop.*North branch/ }).waitFor();
   });
 
+  await t.test("offline sales stay pending on the device and get the server invoice after sync", { timeout: 90_000 }, async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const salesPosts = [];
+    const quotePosts = [];
+    const quote = {
+      quoteId: "quote-1", currency: "INR", subtotalMinor: 12000, discountMinor: 0, taxMinor: 0,
+      totalMinor: 12000, taxMode: "inclusive", taxRateBps: 0,
+      items: [{ skuId: "SKU1", unitPriceMinor: 12000, lineTotalMinor: 12000, quantity: 1 }],
+    };
+    const invoice = {
+      _id: "123456789012345678901234", invoiceNumber: "INV-007", createdAt: "2026-12-13T10:00:00Z",
+      locationName: location.name, cashierName: "Test owner", paymentMethod: "cash", totalMinor: 12000,
+      subtotalMinor: 12000, discountMinor: 0, taxMinor: 0, taxMode: "inclusive", taxRateBps: 0,
+      customerName: "", note: "", refundedMinor: 0, returnStatus: "none", items: [], returns: [],
+      business: {
+        businessName: "Test shop", displayName: "Test shop", address: "", gstin: "",
+        currency: "INR", timeZone: "Asia/Kolkata", receiptFooter: "",
+      },
+    };
+    try {
+      await page.route("**/api/**", (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const respond = (json, status = 200) => route.fulfill({ json, status });
+        if (url.pathname === "/api/auth/me") return respond({
+          type: "workspace",
+          user: { id: "owner-1", fullName: "Test owner" },
+          shop: { id: "shop-1", displayName: "Test shop", shopCode: "TEST", locationCount: 1 },
+          membership: {
+            role: "owner", preset: "cashier",
+            permissions: { pos: true, adjustStock: true, viewReports: true, receiveStock: true, aiInsights: true },
+            assignedLocationIds: [location.id],
+          },
+        });
+        if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+        if (url.pathname === "/api/workspace/notifications") return respond({
+          alerts: [], count: 0, lowCount: 0, outCount: 0, transferCount: 0, limit: 100, hasMore: false, location,
+        });
+        if (url.pathname === "/api/workspace/skus/search") return respond({
+          skus: [{
+            _id: "SKU1", skuCode: "SKU1", productName: "Test product", category: "General",
+            unit: "piece", sellingPriceMinor: 12000, quantity: 5, reorderLevel: 1,
+          }],
+          categories: ["General"], hasMore: false,
+        });
+        if (url.pathname === "/api/workspace/sales/quote") {
+          quotePosts.push(request.postDataJSON());
+          return respond(quote);
+        }
+        if (url.pathname === "/api/workspace/sales") {
+          salesPosts.push(request.postDataJSON());
+          return respond(invoice, 201);
+        }
+        return respond({ message: "Unexpected route" }, 404);
+      });
+      await page.goto(origin + "/app/pos");
+      await page.getByRole("button", { name: "Add Test product, SKU1" }).click();
+      await page.getByRole("button", { name: "Review payment", disabled: false }).waitFor();
+
+      // The cart survives a reload instead of starting empty.
+      await page.reload();
+      await page.locator(".sale-cart").getByText("Test product").waitFor();
+      assert.equal(await page.getByRole("spinbutton", { name: "Quantity for SKU1" }).inputValue(), "1");
+
+      await page.context().setOffline(true);
+      await page.getByText(/Offline —/).waitFor();
+      await page.getByRole("button", { name: "Review payment" }).click();
+      await page.getByText(/Estimated amount/).waitFor();
+      await page.getByRole("button", { name: "Finalize offline" }).click();
+      await page.getByRole("heading", { name: "Sale saved on this device" }).waitFor();
+      await page.getByText("Pending sync", { exact: true }).waitFor();
+      await page.getByText(/^LOCAL-/).waitFor();
+      assert.equal(await page.getByRole("heading", { name: "Sale complete" }).count(), 0);
+      assert.equal(salesPosts.length, 0);
+
+      await page.context().setOffline(false);
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await page.getByRole("heading", { name: "Sale complete" }).waitFor();
+      await page.getByText(/recorded for INV-007/).waitFor();
+      assert.equal(salesPosts.length, 1);
+      assert.equal(salesPosts[0].quoteId, "quote-1");
+      assert.match(salesPosts[0].requestId, /^[a-zA-Z0-9_-]{16,80}$/);
+      assert.ok(quotePosts.length >= 1);
+    } finally {
+      await page.close();
+    }
+  });
+
 });

@@ -23,7 +23,7 @@ export function SaleDialog({ id, title, onClose, children, tone }: { id: string;
   )
 }
 
-export function SaleTotals({ totals, currency, estimate }: { totals?: Totals; currency: string; estimate?: number }) {
+export function SaleTotals({ totals, currency, estimate, totalEstimate }: { totals?: Totals; currency: string; estimate?: number; totalEstimate?: number }) {
   const amount = (value?: number) => value === undefined ? '—' : formatMoney(value, currency)
   const mixedRates = totals?.taxByRate && totals.taxByRate.length > 1 ? totals.taxByRate : undefined
   const inclusive = totals?.taxMode === 'inclusive' ? ', included' : ''
@@ -35,7 +35,7 @@ export function SaleTotals({ totals, currency, estimate }: { totals?: Totals; cu
       {mixedRates ? mixedRates.map(({ taxRateBps, taxMinor }) =>
         <div key={taxRateBps}><dt>Tax ({taxRateBps / 100}%{inclusive})</dt><dd>{amount(taxMinor)}</dd></div>) :
         <div><dt>{tax}</dt><dd>{amount(totals?.taxMinor)}</dd></div>}
-      <div className="sale-totals-total"><dt>Total</dt><dd>{amount(totals?.totalMinor)}</dd></div>
+      <div className="sale-totals-total"><dt>Total</dt><dd>{amount(totals?.totalMinor ?? totalEstimate)}</dd></div>
     </dl>
   )
 }

@@ -147,6 +147,14 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     const winner = results[0].status === 201 ? cart.requestId : (await db.collection("sales").findOne({ _id: id(sale._id) })).requestId;
     const replay = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner });
     assert.equal(replay.data._id, sale._id);
+    // An offline retry may re-price the cart before replaying, so the quote is checked against
+    // live stock instead of being part of the request fingerprint.
+    const repriced = await cashier.api("/workspace/sales", 200, "POST", { ...cart, requestId: winner, quoteId: "a".repeat(64) });
+    assert.equal(repriced.data._id, sale._id);
+    const changedCart = await cashier.api("/workspace/sales", 409, "POST", {
+      ...cart, requestId: winner, items: [{ skuId: otherSkuId, quantity: 1 }],
+    });
+    assert.equal(changedCart.data.code, "REQUEST_CONFLICT");
     assert.equal(await quantityInDb(skuId), 0);
     assert.equal(await movements.countDocuments({ ...shop, type: "sale" }), 1);
     assert.equal(await db.collection("sales").countDocuments(shop), 1);
