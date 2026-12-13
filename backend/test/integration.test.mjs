@@ -9,6 +9,7 @@ import { createAuthRouter } from "../dist/auth.js";
 import { createWorkspaceRouter } from "../dist/workspace.js";
 import { backfillInventoryUnits } from "../dist/migrate-inventory-units.js";
 import { digest } from "../dist/credentials.js";
+import { createMongoRateLimiter, rateLimitIdentity } from "../dist/rate-limit.js";
 
 const uri = process.env.MONGODB_TEST_URI;
 const password = "Linkory test " + randomUUID();
@@ -816,6 +817,44 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       ...request, question: "What is my net sales?",
     });
     assert.equal(unavailableAnswer.code, "AI_UNAVAILABLE");
+  });
+
+  await t.test("AI answers are cached in the shared collection", async () => {
+    const cache = db.collection("aiCache");
+    const docs = await cache.find({}).toArray();
+    assert.ok(docs.length > 0, "answers reached the shared cache");
+    assert.ok(docs.every((doc) => doc.expiresAt instanceof Date && doc.expiresAt > new Date()));
+    assert.ok(docs.every((doc) => doc.answer?.hasData === true && typeof doc.answer.answer === "string"));
+    assert.ok(docs.every((doc) => !JSON.stringify(doc).includes("test-key")), "no provider credentials in cached answers");
+    const indexes = await cache.indexes();
+    assert.ok(indexes.some((index) => index.key?.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "expired answers are removed by TTL");
+  });
+
+  await t.test("shared write limits use hashed fixed windows across instances", async () => {
+    // Two limiters model two backend instances sharing one database.
+    const first = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 3 });
+    const second = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 3 });
+    const key = "linkory_sid=" + randomUUID().replaceAll("-", "").repeat(2).slice(0, 64);
+    const at = Date.UTC(2024, 2, 8, 6, 0, 0);
+
+    for (let index = 0; index < 3; index += 1) {
+      assert.deepEqual(await first(key, at + index), { allowed: true, retryAfter: 0 });
+    }
+    assert.deepEqual(await second(key, at + 3), { allowed: false, retryAfter: 60 }, "the other instance sees the limit");
+    assert.equal((await second(key, at + 4)).allowed, false, "a denied write does not free budget");
+    const record = await db.collection("writeRateLimits").findOne({ _id: rateLimitIdentity(key, 60_000, at)._id });
+    assert.equal(record?.count, 3);
+    assert.match(record._id, /^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(record).includes(key), "the raw session cookie is never stored");
+    assert.equal((await second(key, at + 60_000)).allowed, true, "the next window starts a new counter");
+    assert.notEqual(
+      rateLimitIdentity(key, 60_000, at)._id,
+      rateLimitIdentity(key, 60_000, at + 60_000)._id,
+    );
+    const indexes = await db.collection("writeRateLimits").indexes();
+    assert.ok(indexes.some((index) => index.key?.expiresAt === 1 && index.expireAfterSeconds === 0),
+      "old windows are removed by TTL");
   });
 
   await t.test("account lockout counts failed logins per identity across IPs", async () => {

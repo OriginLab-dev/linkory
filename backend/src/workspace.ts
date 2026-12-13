@@ -12,7 +12,7 @@ import { createAIRouter } from "./ai.js";
 import { createWorkspaceHeaderRouter } from "./workspace-header.js";
 import { createTeamRouter } from "./workspace-team.js";
 import { createActivityRouter, recordActivity } from "./workspace-activity.js";
-import { createRateLimiter } from "./rate-limit.js";
+import { createMongoRateLimiter } from "./rate-limit.js";
 import { invalid, isDuplicateKey, record, text } from "./workspace-data.js";
 import { AuthError, authErrorHandler } from "./workspace-auth.js";
 import type { RequireAuth, WorkspaceLocals } from "./workspace-auth.js";
@@ -31,16 +31,18 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
     db.collection("aiUsage").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
   const router = Router();
-  const allowWrite = createRateLimiter({ windowMs: 60_000, limit: 300 });
+  const allowWrite = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 300 });
 
-  router.use((req, res, next) => {
+  // Express 5 forwards a rejected async middleware promise to the error handler, so a database
+  // failure here becomes a normal 500 instead of an unhandled rejection.
+  router.use(async (req, res, next) => {
     res.set("Cache-Control", "no-store");
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
       next();
       return;
     }
     const token = /(?:^|;\s*)linkory_sid=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? "")?.[1];
-    const result = allowWrite(token ?? req.ip ?? "unknown");
+    const result = await allowWrite(token ?? req.ip ?? "unknown");
     if (!result.allowed) {
       res.set("Retry-After", String(result.retryAfter)).status(429).json({
         code: "RATE_LIMITED",
@@ -119,7 +121,7 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
   router.use(createStockCountRouter(db, requireAuth));
   router.use(createReconciliationRouter(db, requireAuth));
   router.use(createSalesRouter(db, requireAuth));
-  router.use(createAIRouter(db, requireAuth));
+  router.use(await createAIRouter(db, requireAuth));
   router.use(createWorkspaceHeaderRouter(db, requireAuth));
   router.use(createTeamRouter(db, requireAuth));
   router.use(createActivityRouter(db, requireAuth));

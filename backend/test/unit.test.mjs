@@ -7,7 +7,7 @@ import { balanceMilli, bsonMilli, movementQuantities, receiptQuantities } from "
 import { createAccountMailer } from "../dist/account-mail.js";
 import { milliQuantity, roundMinor, sumMinor } from "../dist/sales-money.js";
 import { newest, pageFilter, pageKeys, pageSize, takePage } from "../dist/workspace-pagination.js";
-import { createRateLimiter } from "../dist/rate-limit.js";
+import { rateLimitIdentity } from "../dist/rate-limit.js";
 
 test("fractional quantities and money round with exact integer arithmetic", () => {
   assert.equal(milliQuantity("0.001"), 1);
@@ -51,14 +51,19 @@ test("Resend takes precedence when both mail providers are configured", async (t
   assert.equal(JSON.parse(request.body).from, "Linkory <account@example.test>");
 });
 
-test("workspace write limiting uses a fixed window and recovers after it resets", () => {
-  const allow = createRateLimiter({ windowMs: 1_000, limit: 2 });
-  assert.deepEqual(allow("session-a", 0), { allowed: true, retryAfter: 0 });
-  assert.deepEqual(allow("session-a", 100), { allowed: true, retryAfter: 0 });
-  assert.deepEqual(allow("session-a", 200), { allowed: false, retryAfter: 1 });
-  assert.deepEqual(allow("session-b", 200), { allowed: true, retryAfter: 0 });
-  assert.deepEqual(allow("session-a", 1_000), { allowed: true, retryAfter: 0 });
-  assert.deepEqual(allow("session-a", 1_100), { allowed: true, retryAfter: 0 });
+test("workspace write limiting keys a hashed fixed window and reports the reset delay", () => {
+  const start = rateLimitIdentity("session-a", 1_000, 0);
+  assert.match(start._id, /^[a-f0-9]{64}$/);
+  assert.equal(start._id, rateLimitIdentity("session-a", 1_000, 999)._id, "one bucket per clock window");
+  assert.notEqual(start._id, rateLimitIdentity("session-a", 1_000, 1_000)._id, "the next window gets a new bucket");
+  assert.notEqual(start._id, rateLimitIdentity("session-b", 1_000, 0)._id, "different keys never share a bucket");
+  assert.ok(!start._id.includes("session-a"), "the raw key is never part of the document ID");
+  assert.equal(start.expiresAt.getTime(), 1_000);
+  assert.equal(start.retryAfter, 1);
+  assert.equal(rateLimitIdentity("session-a", 1_000, 400).retryAfter, 1);
+  assert.equal(rateLimitIdentity("session-a", 60_000, 0).retryAfter, 60);
+  assert.equal(rateLimitIdentity("session-a", 60_000, 59_500).retryAfter, 1);
+  assert.equal(rateLimitIdentity("session-a", 60_000, 59_500).expiresAt.getTime(), 60_000);
 });
 
 test("cursors use both the timestamp and the ID and validate untrusted input", () => {

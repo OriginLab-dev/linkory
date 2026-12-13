@@ -28,8 +28,8 @@ type Answer = { answer: string; period: Period; scope: Scope; sources: Source[];
 type Completion = { choices?: { message?: { content?: string } }[] };
 type Popular = { skuId: Id; productName: string; skuCode: string; quantityMilli: number; revenueMinor: number };
 type AIUsage = { _id: string; count: number; expiresAt: Date };
+type CachedAnswer = { _id: string; expiresAt: Date; answer: Answer };
 
-const cache = new Map<string, { expires: number; value: Answer }>();
 const cacheLifetime = 5 * 60 * 1000;
 const maxRangeDays = 366;
 const questionDailyLimit = 10;
@@ -156,23 +156,6 @@ function unavailable() {
   return new AuthError(503, "AI_UNAVAILABLE", "AI insights are temporarily unavailable. Try again later.");
 }
 
-function readCache(key: string) {
-  const hit = cache.get(key);
-  if (!hit) return undefined;
-  if (hit.expires > Date.now()) return hit.value;
-  cache.delete(key);
-  return undefined;
-}
-
-function writeCache(key: string, value: Answer) {
-  if (cache.size > 500) {
-    const now = Date.now();
-    for (const [entry, item] of cache) if (item.expires <= now) cache.delete(entry);
-  }
-  if (cache.size > 500) cache.clear();
-  cache.set(key, { expires: Date.now() + cacheLifetime, value });
-}
-
 function limitReached(label: string) {
   return new AuthError(429, "AI_DAILY_LIMIT", `You have reached today's AI ${label} limit. Try again tomorrow.`);
 }
@@ -208,12 +191,28 @@ async function releaseUse(usage: Collection<AIUsage>, id: string) {
   }
 }
 
-export function createAIRouter(db: Database, requireAuth: RequireAuth) {
+export async function createAIRouter(db: Database, requireAuth: RequireAuth) {
   const router = Router();
   const sales = db.collection<Sale>("sales");
   const shops = db.collection<Shop>("shops");
   const locations = db.collection<LocationDocument>("locations");
   const aiUsage = db.collection<AIUsage>("aiUsage");
+  const aiCache = db.collection<CachedAnswer>("aiCache");
+  // The TTL index only removes expired answers eventually, so every read also excludes them.
+  await aiCache.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+  async function readCache(key: string) {
+    const hit = await aiCache.findOne({ _id: key, expiresAt: { $gt: new Date() } });
+    return hit?.answer;
+  }
+
+  async function writeCache(key: string, value: Answer) {
+    await aiCache.replaceOne(
+      { _id: key },
+      { expiresAt: new Date(Date.now() + cacheLifetime), answer: value },
+      { upsert: true },
+    );
+  }
 
   router.post("/ai/ask", requireAuth({ anyPermission: ["aiInsights"] }), async (req, res) => {
     const scope: WorkspaceScope = res.locals.workspace;
@@ -312,7 +311,7 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
       assignedLocationIds: scope.assignedLocationIds.map((value) => value.toHexString()).sort(),
       from, to, timeZone: zone, currency, question: question.trim().toLowerCase(), model, baseUrl,
     })).digest("hex");
-    const cached = readCache(cacheKey);
+    const cached = await readCache(cacheKey);
     if (cached) {
       res.json(cached);
       return;
@@ -413,7 +412,7 @@ export function createAIRouter(db: Database, requireAuth: RequireAuth) {
       answer: content.slice(0, 4000),
       period, scope: resultScope, sources, hasData: true,
     };
-    writeCache(cacheKey, value);
+    await writeCache(cacheKey, value);
     res.json(value);
   });
 

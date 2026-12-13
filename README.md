@@ -13,7 +13,7 @@ To test owner password recovery without an email provider, use **Forgot password
 3. For account mail, set `RESEND_API_KEY` and `ACCOUNT_EMAIL_FROM` with a verified sender. Resend takes precedence over SMTP when both are configured. The local mail file is available only in development.
 4. From `backend`, run `npm start`. Express serves the built React app and its API on the same origin.
 
-Workspace writes are rate limited to 300 changes per minute per session; further requests receive `429 RATE_LIMITED` with `Retry-After`. Express also sends CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, and HSTS (production) headers.
+Workspace writes are rate limited to 300 changes per minute per session; further requests receive `429 RATE_LIMITED` with `Retry-After`. Counters are stored in MongoDB as hashed fixed windows, so every backend instance shares the same limit and restarts do not reset it. Express also sends CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, and HSTS (production) headers.
 
 If MongoDB is unreachable at boot, the backend makes five connection attempts with 3, 6, 9, and 12 second delays, logging only the attempt number and error name. When the last attempt fails it exits with status `1`, so the start command must be supervised by a process manager that restarts a non-zero exit (`restart: always`, `Restart=always`, PM2, or the platform's equivalent). The worst case is about 80 seconds before that exit, which must fit inside the platform's startup timeout.
 
@@ -50,7 +50,7 @@ Workspace list APIs return `nextCursor` when another page exists. Pass that valu
 
 **Workspace → AI Insights** gives owners a weekly read-only summary and a place to ask questions about sales and stock. The backend runs the same scoped report queries used by the reports, stock and reconciliation screens, sends only aggregated figures to NVIDIA Nemotron, and returns a short answer with its period, location scope, and links back to the source reports. Customer names, emails, phone numbers and tax IDs are never sent.
 
-Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Identical questions are cached briefly, and if `NVIDIA_API_KEY` is missing or the provider fails, the page shows a service-unavailable message instead of crashing. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL` and `NVIDIA_MODEL` in `backend/.env`.
+Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Identical questions are cached briefly in MongoDB, so the cache is shared by every instance and survives restarts, and if `NVIDIA_API_KEY` is missing or the provider fails, the page shows a service-unavailable message instead of crashing. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL` and `NVIDIA_MODEL` in `backend/.env`.
 
 ## Automated tests
 
