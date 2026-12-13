@@ -8,6 +8,7 @@ import mongoose from "mongoose";
 import { createAuthRouter } from "../dist/auth.js";
 import { createWorkspaceRouter } from "../dist/workspace.js";
 import { backfillInventoryUnits } from "../dist/migrate-inventory-units.js";
+import { digest } from "../dist/credentials.js";
 
 const uri = process.env.MONGODB_TEST_URI;
 const password = "Linkory test " + randomUUID();
@@ -33,6 +34,8 @@ test("inventory and checkout transactions on a MongoDB replica set", {
   ownsDatabase = true;
   const app = express();
   app.use(express.json());
+  // Tests that need distinct client IPs send X-Forwarded-For.
+  app.set("trust proxy", 1);
   const auth = await createAuthRouter(db);
   app.use("/auth", auth.router);
   app.use("/workspace", await createWorkspaceRouter(db, auth.requireAuth));
@@ -813,6 +816,92 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       ...request, question: "What is my net sales?",
     });
     assert.equal(unavailableAnswer.code, "AI_UNAVAILABLE");
+  });
+
+  await t.test("account lockout counts failed logins per identity across IPs", async () => {
+    // Only throwaway identities in this temporary database are ever locked.
+    const locked = await register("lockowner");
+    const email = "lockowner@example.test";
+    const limits = db.collection("authRateLimits");
+    const lockWindow = 60 * 60_000;
+    const bucket = Math.floor(Date.now() / lockWindow);
+    const post = async (ip, route, body) => {
+      const response = await fetch(url + route, {
+        method: "POST", signal: AbortSignal.timeout(45_000),
+        headers: { "content-type": "application/json", "x-forwarded-for": ip },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, data: await response.json().catch(() => undefined) };
+    };
+    const attempt = (ip, body) => post(ip, "/auth/login", body);
+    const ownerLogin = { mode: "owner", email, password };
+    const ownerLockId = digest(`${bucket}:owner:${email}`);
+
+    const wrong = await attempt("203.0.113.1", { ...ownerLogin, password: "wrong " + password });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.data.code, "INVALID_CREDENTIALS");
+    assert.equal((await limits.findOne({ _id: ownerLockId }))?.count, 1);
+
+    const good = await attempt("203.0.113.2", ownerLogin);
+    assert.equal(good.status, 200);
+    assert.equal((await limits.findOne({ _id: ownerLockId }))?.count, 1, "a successful login is not a failure");
+
+    const missing = await attempt("203.0.113.3", { mode: "owner", email: "ghost-lock@example.test", password });
+    const wrongAgain = await attempt("203.0.113.4", { ...ownerLogin, password: "wrong-again" });
+    assert.equal(missing.status, 401);
+    assert.deepEqual(missing.data, wrongAgain.data, "unknown and known emails fail identically");
+
+    const failIps = ["203.0.113.10", "203.0.113.11", "203.0.113.12"];
+    for (let index = 0; index < 28; index += 1) {
+      const result = await attempt(failIps[index % failIps.length], { ...ownerLogin, password: `wrong-${index}-${password}` });
+      assert.equal(result.status, 401, `owner failure ${index}`);
+    }
+    const record = await limits.findOne({ _id: ownerLockId });
+    assert.equal(record.count, 30);
+    assert.match(record._id, /^[a-f0-9]{64}$/);
+    assert.ok(!record._id.includes(email) && !record._id.includes(password), "only a hash of the identity is stored");
+    assert.equal(record.expiresAt.getTime(), (bucket + 1) * lockWindow, "the lock expires at the next clock hour");
+
+    const blocked = await attempt("203.0.113.20", ownerLogin);
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.data.code, "ACCOUNT_LOCKED", "the correct password does not bypass the lock");
+    const blockedWrong = await attempt("203.0.113.21", { ...ownerLogin, password: "still-wrong" });
+    assert.equal(blockedWrong.status, 429);
+
+    const recovery = await post("203.0.113.22", "/auth/forgot-password", { email });
+    assert.ok([202, 503].includes(recovery.status), `recovery stays available while locked: ${recovery.status}`);
+    assert.notEqual(recovery.data?.code, "ACCOUNT_LOCKED");
+
+    // A full counter from the previous clock hour must not block the current hour.
+    await limits.deleteOne({ _id: ownerLockId });
+    const previousLockId = digest(`${bucket - 1}:owner:${email}`);
+    await limits.insertOne({ _id: previousLockId, count: 30, expiresAt: new Date(bucket * lockWindow) });
+    assert.equal((await limits.findOne({ _id: previousLockId }))?.count, 30);
+    const afterHour = await attempt("203.0.113.23", ownerLogin);
+    assert.equal(afterHour.status, 200, "the lock is scoped to the clock-hour bucket");
+
+    await worker(locked, "LOCK", { pos: true }, [locationId]);
+    const workerLogin = { mode: "worker", shopCode: locked.shopCode, workerId: "LOCK", password };
+    const workerLockId = digest(`${bucket}:worker:${JSON.stringify([locked.shopCode, "LOCK"])}`);
+    const workerIps = ["203.0.113.13", "203.0.113.14", "203.0.113.15", "203.0.113.16"];
+    for (let index = 0; index < 30; index += 1) {
+      const result = await attempt(workerIps[index % workerIps.length], { ...workerLogin, password: `wrong-${index}` });
+      assert.equal(result.status, 401, `worker failure ${index}`);
+    }
+    assert.equal((await limits.findOne({ _id: workerLockId }))?.count, 30);
+    const unknownWorker = await attempt("203.0.113.17", { ...workerLogin, workerId: "NOPE" });
+    assert.equal(unknownWorker.status, 401);
+    assert.equal(
+      (await limits.findOne({ _id: digest(`${bucket}:worker:${JSON.stringify([locked.shopCode, "NOPE"])}`) }))?.count,
+      1,
+      "an unknown worker ID is counted against its own identity",
+    );
+    const workerBlocked = await attempt("203.0.113.18", workerLogin);
+    assert.equal(workerBlocked.status, 429);
+    assert.equal(workerBlocked.data.code, "ACCOUNT_LOCKED");
+
+    const stored = await limits.find({}).toArray();
+    assert.ok(stored.every((doc) => /^[a-f0-9]{64}$/.test(doc._id)), "every rate-limit and lock record is hashed");
   });
 
 });

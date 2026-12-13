@@ -51,6 +51,7 @@ const minute = 60_000;
 const workspaceLifetime = 7 * 24 * 60 * minute;
 const limitedLifetime = 10 * minute;
 const rateWindow = 15 * minute;
+const lockWindow = 60 * minute;
 
 function invalid(field: string, message: string): never {
   throw new AuthError(422, field, message);
@@ -151,6 +152,33 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
         return limits.findOneAndUpdate({ _id }, update, { returnDocument: "after" });
       });
     if (!record || record.count > max) throttled();
+  }
+
+  // A lock is scoped to the clock-hour bucket and keyed by a hash of the identity, so every IP
+  // shares one counter per identity and no address, email or worker ID is stored in the record.
+  // The expiry is the start of the next clock hour, not sixty minutes after the first failure.
+  function lockRecord(identity: string) {
+    const bucket = Math.floor(Date.now() / lockWindow);
+    return { _id: digest(`${bucket}:${identity}`), expiresAt: new Date((bucket + 1) * lockWindow) };
+  }
+
+  async function accountLocked(identity: string, max: number) {
+    const record = await limits.findOne({ _id: lockRecord(identity)._id });
+    if (record && record.count >= max) {
+      throw new AuthError(429, "ACCOUNT_LOCKED", "Too many failed sign-in attempts. Try again after the hour begins.");
+    }
+  }
+
+  async function recordFailure(identity: string) {
+    const { _id, expiresAt } = lockRecord(identity);
+    const update = { $inc: { count: 1 }, $setOnInsert: { expiresAt } };
+    // The counter exists after the first failure, so a duplicate key retries the same update
+    // without an upsert and a second lock record can never be inserted.
+    await limits.findOneAndUpdate({ _id }, update, { upsert: true, returnDocument: "after" })
+      .catch((error: unknown) => {
+        if (!duplicate(error)) throw error;
+        return limits.findOneAndUpdate({ _id }, update, { returnDocument: "after" });
+      });
   }
 
   function newSession(user: User, type: SessionType, membership?: Membership) {
@@ -284,10 +312,15 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
     if (mode === "owner") {
       const email = emailFrom(req.body);
       await limit(`login:owner:${req.ip}:${email}`, 12);
+      const identity = `owner:${email}`;
+      await accountLocked(identity, 30);
       const user = await users.findOne({ email });
       const valid = await verifyPassword(password, user?.passwordHash);
       const available = valid && user ? await activeOwnerShops(user._id) : [];
-      if (!user || !available.length) throw new AuthError(401, "INVALID_CREDENTIALS", "Invalid email or password.");
+      if (!user || !valid || !available.length) {
+        await recordFailure(identity);
+        throw new AuthError(401, "INVALID_CREDENTIALS", "Invalid email or password.");
+      }
       const first = available[0]!;
       const created = available.length === 1 ? newSession(user, "workspace", first.membership) : newSession(user, "workspace_selection");
       await sessions.insertOne(created.session);
@@ -300,11 +333,16 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
     const code = input(req.body, "shopCode", "shop code", 80).toUpperCase();
     const workerId = input(req.body, "workerId", "worker ID", 80).toUpperCase();
     await limit(`login:worker:${req.ip}:${code}/${workerId}`, 12);
+    // JSON keeps the two components unambiguous, so a slash inside either one cannot collide
+    // with a different worker's identity.
+    const identity = `worker:${JSON.stringify([code, workerId])}`;
+    await accountLocked(identity, 30);
     const shop = await shops.findOne({ shopCode: code });
     const membership = shop ? await memberships.findOne({ shopId: shop._id, workerId, role: "worker", isActive: true }) : null;
     const user = membership ? await users.findOne({ _id: membership.userId }) : null;
     const valid = await verifyPassword(password, user?.passwordHash);
     if (!valid || !user || !shop || !membership) {
+      await recordFailure(identity);
       throw new AuthError(401, "INVALID_CREDENTIALS", "Invalid shop code, worker ID, or password.");
     }
     if (membership.mustChangePassword && (membership.temporaryPasswordExpiresAt?.getTime() ?? 0) <= Date.now()) {

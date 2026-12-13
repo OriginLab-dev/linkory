@@ -75,6 +75,34 @@ app.get("/api/health", (_req, res) => {
   res.json({ status: "ok", databaseConnected: mongoose.connection.readyState === 1 });
 });
 
+const authAttempts = 5;
+const authRetryDelays = [3_000, 6_000, 9_000, 12_000];
+
+// A database instance or its network access can still be coming online when the service boots.
+// Each failed attempt is logged safely and disconnected before the next, and the final failure
+// exits non-zero so the process manager restarts the service instead of leaving auth routes
+// half-initialised. The delays total 30 seconds on top of the connection timeouts.
+async function initializeAuth(uri: string) {
+  for (let attempt = 1; attempt <= authAttempts; attempt += 1) {
+    try {
+      // Force IPv4 so dual-stack/IPv6 connections do not fail Atlas IPv4 allowlists.
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, family: 4 });
+      return await createAuthRouter(mongoose.connection.db!, origin);
+    } catch (error) {
+      console.error(
+        `MongoDB auth initialization failed (attempt ${attempt}/${authAttempts})`,
+        error instanceof Error ? error.name : "unknown error",
+      );
+      await mongoose.disconnect().catch(() => {});
+      const delay = authRetryDelays[attempt - 1];
+      if (delay === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  console.error("MongoDB auth initialization failed after every attempt. Exiting so the process manager can restart the service.");
+  process.exit(1);
+}
+
 const auth = process.env.MONGODB_URI ? await initializeAuth(process.env.MONGODB_URI) : undefined;
 if (auth && mongoose.connection.db) {
   app.use("/api/auth", auth.router);
@@ -83,16 +111,6 @@ if (auth && mongoose.connection.db) {
   app.use(["/api/auth", "/api/workspace"], (_req, res) => {
     res.set("Cache-Control", "no-store").status(503).json({ message: "Account services are temporarily unavailable." });
   });
-}
-
-async function initializeAuth(uri: string) {
-  try {
-    // Force IPv4 so dual-stack/IPv6 connections do not fail Atlas IPv4 allowlists.
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, family: 4 });
-    return await createAuthRouter(mongoose.connection.db!, origin);
-  } catch (error) {
-    console.error("MongoDB auth initialization failed", error instanceof Error ? error.name : "");
-  }
 }
 
 const bodyError: ErrorRequestHandler = (error, _req, res, next) => {
