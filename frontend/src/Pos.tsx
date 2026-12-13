@@ -7,6 +7,7 @@ import type { Workspace } from './auth'
 import { checkoutError, conflictItems, formatMoney, formatSaleDate, moneyInput, paymentNames, stableRequest } from './sales-client'
 import type { CatalogSku, Invoice, Payment, Quote, StockIssue } from './sales-client'
 import { SaleDialog, SaleTotals, SalesLoad, StockConflict } from './SalesUI'
+import { useOnlineStatus } from './offline-sales'
 import { notifySuccess } from './toast'
 import './Sales.css'
 
@@ -60,6 +61,7 @@ function ScanIcon() {
 
 export default function Pos({ session, locationId, locationName }: { session: Workspace; locationId: string; locationName: string }) {
   const key = `linkory.pos.${session.shop.id}.${session.user.id}.${locationId}`
+  const online = useOnlineStatus()
   const [draft, setDraft] = useState(() => existingDraft(key))
   const { cart, cartDiscount, heldId } = draft
   const canDiscount = session.membership.role === 'owner'
@@ -109,7 +111,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
   const currency = quote?.currency ?? completed?.business.currency ?? 'INR'
 
   useEffect(() => {
-    if (!serialized) return
+    if (!serialized || !online) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       workspaceRequest<Quote>('/sales/quote', {
@@ -121,7 +123,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
       })
     }, 180)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [serialized, quoteKey])
+  }, [serialized, quoteKey, online])
 
   useEffect(() => {
     if (completed) saleComplete.current?.focus()
@@ -226,7 +228,7 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
 
   function submitPayment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!quote || conflicts.length) return
+    if (!online || !quote || conflicts.length) return
     const checkout = { ...payload, paymentMethod: payment, customerName, note, quoteId: quote.quoteId, ...(heldId && { heldId }) }
     confirmation.current = stableRequest(confirmation.current, checkout)
     const requestId = confirmation.current.id
@@ -321,9 +323,10 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
   const estimatedSubtotal = cart.reduce((total, line) => total + Math.round(Number(line.quantity || 0) * line.unitPriceMinor), 0)
   return (
     <div className="sale-page">
+      {!online && <p className="sale-offline" role="status">Offline — your cart is saved on this device and will sync when you reconnect.</p>}
       <div className="sale-register-tools">
         {session.shop.locationCount > 1 && <span>{locationName}</span>}
-        <button type="button" className="button sale-hold" onClick={() => open('held')}>Held sales</button>
+        <button type="button" className="button sale-hold" disabled={!online} onClick={() => open('held')}>Held sales</button>
       </div>
       <div className="sale-register">
         <section className="sale-catalog" aria-label="Products">
@@ -336,11 +339,11 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
                 if (!value) setAppliedQuery('')
               }} />
             </div>
-            <button className="button" type="submit">Search</button>
-            <button className="button sale-scan" type="button" onClick={() => open('scan')}><ScanIcon /> Scan barcode</button>
+            <button className="button" type="submit" disabled={!online}>Search</button>
+            <button className="button sale-scan" type="button" disabled={!online} onClick={() => open('scan')}><ScanIcon /> Scan barcode</button>
           </form>
           <div className="sale-categories" aria-label="Product categories">
-            {['', ...new Set([...(catalog.data?.categories ?? []), category].filter(Boolean))].map((name) => <button type="button" className={`button ${category === name ? 'primary' : ''}`} aria-pressed={category === name} key={name} onClick={() => setCategory(name)}>{name || 'All items'}</button>)}
+            {['', ...new Set([...(catalog.data?.categories ?? []), category].filter(Boolean))].map((name) => <button type="button" disabled={!online} className={`button ${category === name ? 'primary' : ''}`} aria-pressed={category === name} key={name} onClick={() => setCategory(name)}>{name || 'All items'}</button>)}
           </div>
           <SalesLoad loading={catalog.loading} error={catalog.error} retry={catalog.refresh} />
           {catalog.data && !catalog.data.skus.length && <p className="operation-notice">No active items match this search.</p>}
@@ -410,8 +413,8 @@ export default function Pos({ session, locationId, locationName }: { session: Wo
           {activeQuote?.error && !conflicts.length && <SalesLoad loading={false} error={activeQuote.error} retry={() => setQuoteAttempt((value) => value + 1)} />}
           {cart.length > 0 && <SaleTotals totals={quote} currency={currency} estimate={Number.isFinite(estimatedSubtotal) ? estimatedSubtotal : undefined} />}
           <div className="sale-cart-actions">
-            <button type="button" className="button primary full" disabled={!quote || conflicts.length > 0 || actionPending} onClick={() => open('payment')}>Review payment</button>
-            <button type="button" className="button sale-hold full" disabled={!formValid || actionPending} onClick={() => open('hold')}>Hold sale</button>
+            <button type="button" className="button primary full" disabled={!quote || !online || conflicts.length > 0 || actionPending} onClick={() => open('payment')}>Review payment</button>
+            <button type="button" className="button sale-hold full" disabled={!online || !formValid || actionPending} onClick={() => open('hold')}>Hold sale</button>
           </div>
         </section>
       </div>

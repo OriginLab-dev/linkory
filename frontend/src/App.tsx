@@ -4,6 +4,7 @@ import type { ComponentProps, FormEvent, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { authPost, useAuthAction, useSession } from './auth'
 import type { AuthSession, Workspace } from './auth'
+import { clearPosStorage } from './offline-sales'
 import { showNavigationSuccess } from './toast'
 import { navigate, useLocation } from './router'
 import WorkspacePage, { CopyValue } from './Workspace'
@@ -100,6 +101,7 @@ function Home({ session }: { session: AuthSession | null | undefined }) {
   function signOut() {
     void action.run(async () => {
       await authPost('logout')
+      clearPosStorage()
       navigate('/', { replace: true })
     })
   }
@@ -293,6 +295,7 @@ function Login({ initial }: { initial: AuthSession | null }) {
   function cancel() {
     void action.run(async () => {
       await authPost('logout')
+      clearPosStorage()
       setMode(null)
     })
   }

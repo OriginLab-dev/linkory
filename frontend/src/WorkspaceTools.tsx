@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { authGet, authPost, useAuthAction, useWorkspaceQuery } from './auth'
 import { SaleDialog, SalesLoad } from './SalesUI'
+import { clearPosStorage } from './offline-sales'
 import { navigate } from './router'
 
 const iconPaths = {
@@ -248,10 +249,12 @@ export function ProfilePage() {
         )}
         <button className="button remove full" type="button" disabled={signOut.pending} onClick={() => void signOut.run(async () => {
           await authPost('logout')
+          clearPosStorage()
           navigate('/login', { replace: true })
         })}>{signOut.pending ? 'Signing out…' : 'Sign out'}</button>
         <button className="button remove full" type="button" disabled={signOutAll.pending} onClick={() => void signOutAll.run(async () => {
           await authPost('logout-all')
+          clearPosStorage()
           navigate('/login', { replace: true })
         })}>{signOutAll.pending ? 'Signing out…' : 'Sign out everywhere'}</button>
         {signOut.error && <p className="form-status" role="alert">{signOut.error}</p>}
