@@ -203,6 +203,9 @@
 .shop-profile div + div { border-top: 1px solid var(--line); }
 .shop-profile dt { color: var(--muted); }
 .shop-profile dd { margin: 0; }
+.session-list { list-style: none; margin: 0 0 12px; padding: 0; }
+.session-list li { display: flex; justify-content: space-between; gap: 12px; padding-block: 8px; border-top: 1px solid var(--line); }
+.session-list .workspace-note { margin: 0; }
 .workspace-actions { flex-wrap: wrap; margin-top: 12px; }
 .copy-action { display: grid; gap: 4px; }
 .copy-action span:empty { display: none; }

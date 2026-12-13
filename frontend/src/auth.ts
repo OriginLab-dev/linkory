@@ -46,6 +46,10 @@ export function authPost<T>(route: string, values = {}) {
   })
 }
 
+export function authGet<T>(route: string) {
+  return request<T>('auth/' + route, {})
+}
+
 export function workspaceGet<T>(settings = false) {
   return request<T>(settings ? 'workspace/settings' : 'workspace', {})
 }

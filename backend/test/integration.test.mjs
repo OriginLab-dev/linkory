@@ -56,7 +56,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       const nextCookie = response.headers.get("set-cookie");
       if (nextCookie) cookie = nextCookie.split(";")[0];
       if (expected !== undefined) assert.equal(response.status, expected, `${method} ${route} ${data?.code ?? ""} ${data?.message ?? ""}`);
-      return { status: response.status, data };
+      return { status: response.status, data, headers: response.headers };
     };
     api.cookie = () => cookie;
     return api;
@@ -892,6 +892,72 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.ok(await countFor(edited.id) > 0, "an unchanged or location-only edit keeps the session");
   });
 
+  await t.test("active sessions expose safe metadata and sign-out-everywhere revokes them", async () => {
+    const shop = await register("sessionowner");
+    const email = "sessionowner@example.test";
+    const sessions = db.collection("sessions");
+    const userId = (await db.collection("users").findOne({ email }))._id;
+    const other = actor();
+    await other("/auth/login", 200, "POST", { mode: "owner", email, password });
+    assert.equal(await sessions.countDocuments({ userId }), 2, "two browsers hold two sessions");
+
+    const listed = await shop.api("/auth/sessions", 200);
+    assert.equal(listed.data.sessions.length, 2);
+    assert.equal(listed.data.sessions.filter((session) => session.current).length, 1);
+    for (const session of listed.data.sessions) {
+      assert.deepEqual(Object.keys(session).sort(), ["createdAt", "current", "expiresAt", "id"]);
+      assert.match(session.id, /^[a-f0-9]{16}$/);
+      assert.ok(!JSON.stringify(session).includes("tokenHash"), "token hashes stay in the database");
+    }
+    // Another account can only see its own sessions.
+    const outsiderSessions = (await outsider.api("/auth/sessions", 200)).data.sessions;
+    assert.equal(outsiderSessions.length, 1);
+    assert.ok(!outsiderSessions.some((session) => listed.data.sessions.some((own) => own.id === session.id)));
+
+    const cleared = await shop.api("/auth/logout-all", 204, "POST");
+    assert.match(cleared.headers.get("set-cookie"), /^linkory_sid=;/);
+    assert.equal(await sessions.countDocuments({ userId }), 0, "every session for the account is revoked");
+    await shop.api("/auth/me", 401);
+    await other("/auth/me", 401);
+    await outsider.api("/auth/me", 200);
+  });
+
+  await t.test("HTTPS deployments issue and clear __Host- cookies", async () => {
+    const secureApp = express();
+    secureApp.use(express.json());
+    const secureAuth = await createAuthRouter(db, "https://linkory.example");
+    secureApp.use("/auth", secureAuth.router);
+    const secureServer = secureApp.listen(0, "127.0.0.1");
+    await once(secureServer, "listening");
+    const base = "http://127.0.0.1:" + secureServer.address().port;
+    try {
+      const response = await fetch(base + "/auth/register", {
+        method: "POST", signal: AbortSignal.timeout(45_000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerName: "Host cookie", email: "hostcookie@example.test", password,
+          shopName: "Host cookie", businessName: "Host cookie", shopType: "Grocery & general retail",
+        }),
+      });
+      assert.equal(response.status, 201);
+      const setCookie = response.headers.get("set-cookie");
+      assert.match(setCookie, /^__Host-linkory_sid=[a-f0-9]{64};/);
+      assert.match(setCookie, /; Secure/);
+      assert.match(setCookie, /; Path=\//);
+      assert.doesNotMatch(setCookie, /; Domain=/i, "__Host- cookies must not set a domain");
+
+      const cookie = setCookie.split(";")[0];
+      const cleared = await fetch(base + "/auth/logout", {
+        method: "POST", signal: AbortSignal.timeout(45_000), headers: { cookie },
+      });
+      assert.equal(cleared.status, 204);
+      assert.match(cleared.headers.get("set-cookie"), /^__Host-linkory_sid=;/);
+      assert.equal(await db.collection("sessions").countDocuments({ tokenHash: digest(cookie.split("=")[1]) }), 0);
+    } finally {
+      await new Promise((resolve, reject) => secureServer.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
   await t.test("account lockout counts failed logins per identity across IPs", async () => {
     // Only throwaway identities in this temporary database are ever locked.
     const locked = await register("lockowner");
@@ -905,7 +971,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
         headers: { "content-type": "application/json", "x-forwarded-for": ip },
         body: JSON.stringify(body),
       });
-      return { status: response.status, data: await response.json().catch(() => undefined) };
+      return { status: response.status, data: await response.json().catch(() => undefined), headers: response.headers };
     };
     const attempt = (ip, body) => post(ip, "/auth/login", body);
     const ownerLogin = { mode: "owner", email, password };
@@ -939,6 +1005,10 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     const blocked = await attempt("203.0.113.20", ownerLogin);
     assert.equal(blocked.status, 429);
     assert.equal(blocked.data.code, "ACCOUNT_LOCKED", "the correct password does not bypass the lock");
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    const untilNextHour = Math.ceil(((bucket + 1) * lockWindow - Date.now()) / 1000);
+    assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && Math.abs(retryAfter - untilNextHour) <= 3,
+      `ACCOUNT_LOCKED points at the next clock hour: ${retryAfter} vs ${untilNextHour}`);
     const blockedWrong = await attempt("203.0.113.21", { ...ownerLogin, password: "still-wrong" });
     assert.equal(blockedWrong.status, 429);
 

@@ -33,6 +33,7 @@ export type Session = {
   credentialVersion: number;
   membershipId?: Id;
   shopId?: Id;
+  createdAt?: Date;
   expiresAt: Date;
 };
 type AccountToken = {
@@ -46,7 +47,8 @@ type AccountToken = {
 
 const shopTypes = ["Grocery & general retail", "Electrical & electronics", "Clothing", "Footwear", "Other"];
 const ownerPermissions = { pos: true, receiveStock: true, adjustStock: true, returns: true, viewCosts: true, viewReports: true, aiInsights: true };
-const cookieName = "linkory_sid";
+const plainCookieName = "linkory_sid";
+const secureCookieName = "__Host-linkory_sid";
 const minute = 60_000;
 const workspaceLifetime = 7 * 24 * 60 * minute;
 const limitedLifetime = 10 * minute;
@@ -94,8 +96,10 @@ function throttled(): never {
   throw new AuthError(429, "TOO_MANY_ATTEMPTS", "Too many attempts. Wait a few minutes and try again.");
 }
 
-function requestToken(req: Request) {
-  return /(?:^|;\s*)linkory_sid=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? "")?.[1];
+// Read only the cookie name for the current environment, so a plain cookie injected by another
+// host cannot be presented to a deployment that issues __Host- cookies.
+function requestToken(req: Request, name: string) {
+  return new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})(?:;|$)`).exec(req.headers.cookie ?? "")?.[1];
 }
 
 function shopCode() {
@@ -135,7 +139,11 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
   ]);
 
   const router = Router();
-  const cookieOptions: CookieOptions = { httpOnly: true, sameSite: "lax", secure: origin?.startsWith("https:") ?? false, path: "/" };
+  const secureCookies = origin?.startsWith("https:") ?? false;
+  // __Host- requires Secure, Path=/ and no Domain, which only works over HTTPS. Development keeps
+  // the plain name so the cookie still works on http://localhost.
+  const cookieName = secureCookies ? secureCookieName : plainCookieName;
+  const cookieOptions: CookieOptions = { httpOnly: true, sameSite: "lax", secure: secureCookies, path: "/" };
 
   router.use((_req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -187,6 +195,7 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
     const temporaryDeadline = type === "first_password" ? membership?.temporaryPasswordExpiresAt?.getTime() : undefined;
     const session: Session = {
       tokenHash: digest(token), type, userId: user._id, credentialVersion: user.credentialVersion,
+      createdAt: new Date(),
       expiresAt: new Date(Math.min(deadline, temporaryDeadline ?? deadline)),
       ...(membership && { membershipId: membership._id, shopId: membership.shopId }),
     };
@@ -221,7 +230,7 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
   }
 
   async function currentSession(req: Request) {
-    const token = requestToken(req);
+    const token = requestToken(req, cookieName);
     if (!token) missingSession();
     const session = await sessions.findOne({ tokenHash: digest(token), expiresAt: { $gt: new Date() } });
     if (!session) missingSession();
@@ -254,7 +263,7 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
   });
 
   async function removePresentedSession(req: Request) {
-    const token = requestToken(req);
+    const token = requestToken(req, cookieName);
     if (token) await sessions.deleteOne({ tokenHash: digest(token) });
   }
 
@@ -291,7 +300,7 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
           await locations.insertOne(location, { session });
           await memberships.insertOne(membership, { session });
           await sessions.insertOne(created.session, { session });
-          const previous = requestToken(req);
+          const previous = requestToken(req, cookieName);
           if (previous) await sessions.deleteOne({ tokenHash: digest(previous) }, { session });
         });
         issueCookie(res, created);
@@ -360,7 +369,7 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
         throw new AuthError(403, "TEMP_PASSWORD_EXPIRED", "Your temporary password has expired. Ask your shop owner for a new one.");
       }
       await sessions.insertOne(created.session, { session });
-      const presented = requestToken(req);
+      const presented = requestToken(req, cookieName);
       if (presented) await sessions.deleteOne({ tokenHash: digest(presented) }, { session });
       return current;
     });
@@ -429,6 +438,32 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
   router.post("/logout", async (req, res) => {
     await removePresentedSession(req);
     res.clearCookie(cookieName, cookieOptions).status(204).end();
+  });
+
+  // Ends every session for the signed-in account, including other browsers and devices. The
+  // deletion is scoped to the user resolved by requireAuth, never to a supplied ID.
+  router.post("/logout-all", requireAuth(), async (_req, res) => {
+    await sessions.deleteMany({ userId: res.locals.workspace.userId });
+    res.clearCookie(cookieName, cookieOptions).status(204).end();
+  });
+
+  router.get("/sessions", requireAuth(), async (req, res) => {
+    const token = requestToken(req, cookieName);
+    const presented = token ? digest(token) : "";
+    const active = await sessions
+      .find({ userId: res.locals.workspace.userId, expiresAt: { $gt: new Date() } })
+      .sort({ createdAt: -1, expiresAt: -1 })
+      .toArray();
+    // Only opaque metadata leaves the server: an irreversible identifier, timestamps and whether
+    // this browser owns the session. Token hashes never leave the database.
+    res.json({
+      sessions: active.map((session) => ({
+        id: digest(`session:${session.tokenHash}`).slice(0, 16),
+        createdAt: session.createdAt ?? null,
+        expiresAt: session.expiresAt,
+        current: session.tokenHash === presented,
+      })),
+    });
   });
 
   function mailOrigin(req: Request) {
@@ -529,6 +564,12 @@ export async function createAuthRouter(db: Database, origin: string | undefined)
     if (error instanceof PasswordCapacityError) {
       res.set("Retry-After", "2").status(429).json({ code: "BUSY", message: "Sign-in is busy. Wait a moment and try again." });
     } else {
+      if (error instanceof AuthError && error.code === "ACCOUNT_LOCKED") {
+        // A lock lasts until the next clock-hour bucket, so tell the client when to retry.
+        const now = Date.now();
+        const retryAfter = Math.max(1, Math.ceil(((Math.floor(now / lockWindow) + 1) * lockWindow - now) / 1000));
+        res.set("Retry-After", String(retryAfter));
+      }
       authErrorHandler(error, req, res, next);
     }
   });
