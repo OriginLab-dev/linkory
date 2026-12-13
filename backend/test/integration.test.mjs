@@ -5,6 +5,7 @@ import http from "node:http";
 import { test } from "node:test";
 import express from "express";
 import mongoose from "mongoose";
+import sharp from "sharp";
 import { createAuthRouter } from "../dist/auth.js";
 import { createWorkspaceRouter } from "../dist/workspace.js";
 import { backfillInventoryUnits } from "../dist/migrate-inventory-units.js";
@@ -38,8 +39,37 @@ test("inventory and checkout transactions on a MongoDB replica set", {
   // Tests that need distinct client IPs send X-Forwarded-For.
   app.set("trust proxy", 1);
   const auth = await createAuthRouter(db);
+  const photoObjects = new Map();
+  const deletedPhotoVersions = [];
+  let photoSeq = 0;
+  const mockPhotoStore = {
+    isConfigured: () => true,
+    createPresignedPut: async (key) => `https://mock-b2.test/${encodeURIComponent(key)}`,
+    getObjectBytes: async (key) => {
+      const entry = photoObjects.get(key);
+      if (!entry) {
+        const err = new Error("Not found");
+        err.name = "NoSuchKey";
+        throw err;
+      }
+      return entry;
+    },
+    putFinalObject: async (key, bytes) => {
+      const versionId = `v-${++photoSeq}`;
+      photoObjects.set(key, { bytes, versionId });
+      return { versionId };
+    },
+    createPresignedGet: async (key, versionId) => `https://mock-b2.test/signed/${encodeURIComponent(key)}?versionId=${encodeURIComponent(versionId ?? "")}`,
+    deleteObject: async (key, versionId) => {
+      deletedPhotoVersions.push({ key, versionId });
+      const current = photoObjects.get(key);
+      if (current && (!versionId || current.versionId === versionId)) {
+        photoObjects.delete(key);
+      }
+    },
+  };
   app.use("/auth", auth.router);
-  app.use("/workspace", await createWorkspaceRouter(db, auth.requireAuth));
+  app.use("/workspace", await createWorkspaceRouter(db, auth.requireAuth, mockPhotoStore));
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = "http://127.0.0.1:" + server.address().port;
@@ -1153,6 +1183,97 @@ test("inventory and checkout transactions on a MongoDB replica set", {
 
     const stored = await limits.find({}).toArray();
     assert.ok(stored.every((doc) => /^[a-f0-9]{64}$/.test(doc._id)), "every rate-limit and lock record is hashed");
+  });
+
+  await t.test("product photo upload, decode verification, preserve, replace, remove and cleanup", async () => {
+    const pngBytes = await sharp({ create: { width: 4, height: 4, channels: 3, background: { r: 20, g: 120, b: 200 } } }).png().toBuffer();
+    const webpBytes = await sharp({ create: { width: 4, height: 4, channels: 3, background: { r: 220, g: 80, b: 20 } } }).webp().toBuffer();
+
+    await inventory.api("/workspace/products/photo-upload", 403, "POST", { contentType: "image/png", size: pngBytes.byteLength });
+    const { data: grant1 } = await owner.api("/workspace/products/photo-upload", 201, "POST", {
+      contentType: "image/png", size: pngBytes.byteLength,
+    });
+    const pendingKey1 = decodeURIComponent(new URL(grant1.uploadUrl).pathname.slice(1));
+    assert.match(pendingKey1, new RegExp(`^pending/${owner.shopId.toHexString()}/${grant1.uploadId}\\.png$`));
+    photoObjects.set(pendingKey1, { bytes: pngBytes, versionId: "pv-1" });
+
+    // Cross-shop uploadId cannot be used by outsider.
+    await outsider.api("/workspace/products", 404, "POST", {
+      name: "Stolen photo", category: "Test", unit: "piece", photoUploadId: grant1.uploadId,
+      skus: [{ skuCode: "STOLEN-1", sellingPrice: 10 }],
+    });
+
+    // Attach photo on product creation.
+    const { data: created } = await owner.api("/workspace/products", 201, "POST", {
+      name: "Photo Mug", category: "Home", unit: "piece", photoUploadId: grant1.uploadId,
+      skus: [{ skuCode: "MUG-1", sellingPrice: 250 }],
+    });
+    assert.equal(created.product.hasPhoto, true);
+    assert.match(created.product.photoUrl, /^\/api\/workspace\/products\/[a-f0-9]{24}\/photo\?/);
+    assert.equal(created.product.photo, undefined, "raw B2 object key is never returned in JSON");
+    assert.equal(photoObjects.has(pendingKey1), false, "pending object cleaned up after commit");
+
+    const storedProduct = await db.collection("products").findOne({ _id: id(created.product._id) });
+    assert.match(storedProduct.photo.key, new RegExp(`^shops/${owner.shopId.toHexString()}/products/${created.product._id}/`));
+    assert.ok(storedProduct.photo.versionId);
+
+    // Upload ID cannot be reused once consumed.
+    await owner.api("/workspace/products", 409, "POST", {
+      name: "Reused photo", category: "Home", unit: "piece", photoUploadId: grant1.uploadId,
+      skus: [{ skuCode: "MUG-REUSE", sellingPrice: 250 }],
+    });
+
+    // Authenticated photo endpoint redirects for owner/worker and rejects outsider.
+    const ownerPhoto = await fetch(`${url}/workspace/products/${created.product._id}/photo`, {
+      headers: { cookie: owner.api.cookie() }, redirect: "manual",
+    });
+    assert.equal(ownerPhoto.status, 302);
+    assert.match(ownerPhoto.headers.get("location"), /https:\/\/mock-b2\.test\/signed\//);
+    const outsiderPhoto = await fetch(`${url}/workspace/products/${created.product._id}/photo`, {
+      headers: { cookie: outsider.api.cookie() }, redirect: "manual",
+    });
+    assert.equal(outsiderPhoto.status, 404);
+
+    // Omitting photo fields on PATCH preserves existing photo.
+    await owner.api(`/workspace/products/${created.product._id}`, 200, "PATCH", { name: "Photo Mug Updated" });
+    const afterRename = await db.collection("products").findOne({ _id: id(created.product._id) });
+    assert.deepEqual(afterRename.photo, storedProduct.photo);
+
+    // Invalid decoded file on save is rejected and preserves existing photo.
+    const { data: badGrant } = await owner.api("/workspace/products/photo-upload", 201, "POST", {
+      contentType: "image/png", size: 64,
+    });
+    const badPendingKey = decodeURIComponent(new URL(badGrant.uploadUrl).pathname.slice(1));
+    photoObjects.set(badPendingKey, { bytes: Buffer.from("not-a-real-image"), versionId: "pv-bad" });
+    await owner.api(`/workspace/products/${created.product._id}`, 422, "PATCH", { photoUploadId: badGrant.uploadId });
+    assert.deepEqual((await db.collection("products").findOne({ _id: id(created.product._id) })).photo, storedProduct.photo);
+
+    // Failed save (duplicate SKU) cleans up newly created orphan final object and preserves existing photo.
+    const { data: grant2 } = await owner.api("/workspace/products/photo-upload", 201, "POST", {
+      contentType: "image/webp", size: webpBytes.byteLength,
+    });
+    const pendingKey2 = decodeURIComponent(new URL(grant2.uploadUrl).pathname.slice(1));
+    photoObjects.set(pendingKey2, { bytes: webpBytes, versionId: "pv-2" });
+    const countBeforeFail = photoObjects.size;
+    await owner.api(`/workspace/products/${created.product._id}`, 409, "PATCH", {
+      photoUploadId: grant2.uploadId,
+      skus: [{ skuCode: "STANDARD", sellingPrice: 100 }], // duplicate SKU in shop
+    });
+    assert.equal(photoObjects.size, countBeforeFail, "orphaned final object was cleaned up on failed save");
+    assert.deepEqual((await db.collection("products").findOne({ _id: id(created.product._id) })).photo, storedProduct.photo);
+
+    // Successful replace commits new photo and deletes previous photo by key and versionId.
+    await owner.api(`/workspace/products/${created.product._id}`, 200, "PATCH", { photoUploadId: grant2.uploadId });
+    const replaced = await db.collection("products").findOne({ _id: id(created.product._id) });
+    assert.notEqual(replaced.photo.key, storedProduct.photo.key);
+    assert.ok(deletedPhotoVersions.some((d) => d.key === storedProduct.photo.key && d.versionId === storedProduct.photo.versionId));
+
+    // Explicit removePhoto clears photo and deletes old object by key and versionId.
+    await owner.api(`/workspace/products/${created.product._id}`, 200, "PATCH", { removePhoto: true });
+    const removed = await db.collection("products").findOne({ _id: id(created.product._id) });
+    assert.equal(removed.photo, undefined);
+    assert.ok(deletedPhotoVersions.some((d) => d.key === replaced.photo.key && d.versionId === replaced.photo.versionId));
+    await owner.api(`/workspace/products/${created.product._id}/photo`, 404);
   });
 
 });

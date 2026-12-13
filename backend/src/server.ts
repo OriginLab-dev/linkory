@@ -5,6 +5,7 @@ import express from "express";
 import type { ErrorRequestHandler } from "express";
 import mongoose from "mongoose";
 import { createAuthRouter } from "./auth.js";
+import { getB2EndpointOrigin } from "./product-photos.js";
 import { createWorkspaceRouter } from "./workspace.js";
 
 const app = express();
@@ -31,17 +32,18 @@ if (process.env.NODE_ENV === "production" && proxySetting === undefined) {
 }
 app.set("trust proxy", proxyHops);
 
+const b2Origin = getB2EndpointOrigin();
 const contentSecurityPolicy = [
   "default-src 'self'",
   "base-uri 'self'",
   "object-src 'none'",
   "frame-ancestors 'none'",
   "form-action 'self'",
-  "img-src 'self' data:",
+  `img-src 'self' data: blob: ${b2Origin}`,
   "font-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "script-src 'self'",
-  "connect-src 'self'",
+  `connect-src 'self' ${b2Origin}`,
 ].join("; ");
 
 app.use((_req, res, next) => {

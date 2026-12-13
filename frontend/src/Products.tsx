@@ -1,8 +1,8 @@
 import { StockAdjustment } from './StockAdjustment'
 import { WorkspacePagination } from './WorkspacePagination'
-import { useWorkspacePage } from './auth'
+import { AuthRequestError, useWorkspacePage } from './auth'
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import type { ChangeEvent, FormEvent, ReactNode } from 'react'
 import { workspaceMutation, workspaceRequest } from './auth'
 import { navigateWithSuccess, notifySuccess } from './toast'
 import './Operations.css'
@@ -35,9 +35,21 @@ type Product = {
   description?: string
   attributes: Record<string, string>
   hasVariants: boolean
+  hasPhoto?: boolean
+  photoUrl?: string | null
   isArchived: boolean
   skus: Sku[]
 }
+type PhotoUploadGrant = {
+  uploadId: string
+  uploadUrl: string
+  method: 'PUT'
+  headers: Record<string, string>
+  maxBytes: number
+  expiresInSeconds: number
+}
+const allowedPhotoTypes = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const maxPhotoBytes = 5 * 1024 * 1024
 type Movement = {
   _id: string
   skuId: string
@@ -179,6 +191,48 @@ function StockBadge({ status }: { status: Sku['status'] }) {
   return <span className={`stock-badge ${status ?? 'in_stock'}`}>{stockLabel(status)}</span>
 }
 
+function PhotoPlaceholder({ label }: { label?: string }) {
+  return (
+    <span className="product-photo-placeholder" aria-hidden={!label}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="5" width="18" height="14" rx="2" />
+        <circle cx="8.5" cy="10" r="1.5" />
+        <path d="m21 15-4.5-4.5L7 19" />
+      </svg>
+      {label && <span>{label}</span>}
+    </span>
+  )
+}
+
+function ProductPhotoBox({
+  src,
+  alt,
+  className,
+  placeholderLabel,
+}: {
+  src?: string | null
+  alt: string
+  className: string
+  placeholderLabel?: string
+}) {
+  const [failedSrc, setFailedSrc] = useState('')
+  const showImage = Boolean(src && failedSrc !== src)
+  return (
+    <div className={className}>
+      {showImage ? (
+        <img
+          src={src!}
+          alt={alt}
+          className="product-photo-img"
+          onError={() => setFailedSrc(src!)}
+        />
+      ) : (
+        <PhotoPlaceholder label={placeholderLabel} />
+      )}
+    </div>
+  )
+}
+
 function TableFrame({ children }: { children: ReactNode }) {
   return <div className="operation-table-scroll"><table className="operation-table" role="table">{children}</table></div>
 }
@@ -221,7 +275,12 @@ export function ProductList({ canManage, canSeeCosts, locationId }: { canManage:
         <TableFrame><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Product</th><th scope="col" role="columnheader">SKU</th><th scope="col" role="columnheader">Price</th>{canSeeCosts && <th scope="col" role="columnheader">Cost</th>}<th scope="col" role="columnheader">On hand</th><th scope="col" role="columnheader">Status</th></tr></thead><tbody role="rowgroup">
           {rows.map(({ product, sku }) => (
             <tr role="row" key={sku._id}>
-              <TableCell label="Product"><a href={`/app/products/${product._id}`}>{product.name}</a><small>{product.category} · {product.unit}</small></TableCell>
+              <TableCell label="Product">
+                <div className="product-list-item">
+                  <ProductPhotoBox src={product.photoUrl} alt="" className="product-photo-thumb" />
+                  <div><a href={`/app/products/${product._id}`}>{product.name}</a><small>{product.category} · {product.unit}</small></div>
+                </div>
+              </TableCell>
               <TableCell label="SKU">{sku.skuCode}{sku.variantLabel && <small>{sku.variantLabel}</small>}</TableCell>
               <TableCell label="Price">{money(sku.sellingPriceMinor)}</TableCell>
               {canSeeCosts && <TableCell label="Cost">{sku.costPriceMinor === undefined ? '—' : money(sku.costPriceMinor)}</TableCell>}
@@ -273,9 +332,65 @@ function ProductEditor({ product, existingSkus }: { product?: Product; existingS
   const [hasVariants, setHasVariants] = useState(() => product?.hasVariants ?? false)
   const [attributes, setAttributes] = useState<Record<string, string>>(() => product?.attributes ?? {})
   const [skus, setSkus] = useState<SkuForm[]>(() => existingSkus?.map(skuFormValue) ?? [emptySku(0)])
+  const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [previewUrl, setPreviewUrl] = useState('')
+  const [removePhoto, setRemovePhoto] = useState(false)
+  const [photoError, setPhotoError] = useState('')
+  const [pendingUpload, setPendingUpload] = useState<{ file: File; uploadId: string } | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const previewUrlRef = useRef('')
   const nextSkuKey = useRef(1)
   const activeCount = skus.filter((sku) => !sku.isArchived).length
   const productId = product?._id
+
+  useEffect(() => () => {
+    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+  }, [])
+
+  function clearSelectedPhoto() {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current)
+      previewUrlRef.current = ''
+    }
+    setPreviewUrl('')
+    setSelectedFile(null)
+    setPendingUpload(null)
+    if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
+  function handlePhotoChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    if (!allowedPhotoTypes.has(file.type)) {
+      setPhotoError('Choose a JPEG, PNG, or WebP image.')
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      return
+    }
+    if (file.size < 1 || file.size > maxPhotoBytes) {
+      setPhotoError('Product photo must be 5 MB or smaller.')
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      return
+    }
+    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+    const nextPreview = URL.createObjectURL(file)
+    previewUrlRef.current = nextPreview
+    setPreviewUrl(nextPreview)
+    setSelectedFile(file)
+    setRemovePhoto(false)
+    setPhotoError('')
+    setPendingUpload(null)
+  }
+
+  function handleRemovePhoto() {
+    setPhotoError('')
+    if (selectedFile) {
+      clearSelectedPhoto()
+      return
+    }
+    if (product?.hasPhoto) {
+      setRemovePhoto(true)
+    }
+  }
 
   function updateSku(key: string, changes: Partial<SkuForm>) {
     setSkus((current) => current.map((sku) => sku.key === key ? { ...sku, ...changes } : sku))
@@ -297,21 +412,63 @@ function ProductEditor({ product, existingSkus }: { product?: Product; existingS
     event.preventDefault()
     const originals = new Map(existingSkus?.map((sku) => [sku._id, JSON.stringify(skuFormValue(sku))]))
     const rows = skus.filter((sku) => !sku.skuId || JSON.stringify(sku) !== originals.get(sku.skuId))
-    const body = {
-      name, category, unit, description, hasVariants, attributes,
-      ...(rows.length > 0 && { skus: rows.map((sku) => ({
-        ...(sku.skuId && { skuId: sku.skuId }),
-        skuCode: sku.skuCode, variantLabel: sku.variantLabel, barcode: sku.barcode,
-        sellingPrice: Number(sku.sellingPrice), costPrice: sku.costPrice === '' ? '' : Number(sku.costPrice),
-        taxRateBps: sku.taxRate === '' ? null : Math.round(Number(sku.taxRate) * 100), hsn: sku.hsn,
-        reorderLevel: Number(sku.reorderLevel), ...(sku.skuId && { isArchived: sku.isArchived }),
-      })) }),
-    }
-    const success = await action.run(() => productId
-      ? workspaceMutation(`/products/${encodeURIComponent(productId)}`, 'PATCH', body)
-      : workspaceMutation('/products', 'POST', body))
+    const success = await action.run(async () => {
+      let photoUploadId: string | undefined
+      if (selectedFile) {
+        if (pendingUpload && pendingUpload.file === selectedFile) {
+          photoUploadId = pendingUpload.uploadId
+        } else {
+          const grant = await workspaceMutation<PhotoUploadGrant>('/products/photo-upload', 'POST', {
+            contentType: selectedFile.type,
+            size: selectedFile.size,
+          })
+          const putResponse = await fetch(grant.uploadUrl, {
+            method: grant.method,
+            headers: grant.headers,
+            body: selectedFile,
+          }).catch(() => {
+            throw new Error('Could not upload the photo to storage. Check your connection and try again.')
+          })
+          if (!putResponse.ok) {
+            throw new Error('Could not upload the photo to storage. Try again.')
+          }
+          photoUploadId = grant.uploadId
+          setPendingUpload({ file: selectedFile, uploadId: grant.uploadId })
+        }
+      }
+
+      const body = {
+        name, category, unit, description, hasVariants, attributes,
+        ...(photoUploadId && { photoUploadId }),
+        ...(productId && !photoUploadId && removePhoto && product?.hasPhoto && { removePhoto: true }),
+        ...(rows.length > 0 && { skus: rows.map((sku) => ({
+          ...(sku.skuId && { skuId: sku.skuId }),
+          skuCode: sku.skuCode, variantLabel: sku.variantLabel, barcode: sku.barcode,
+          sellingPrice: Number(sku.sellingPrice), costPrice: sku.costPrice === '' ? '' : Number(sku.costPrice),
+          taxRateBps: sku.taxRate === '' ? null : Math.round(Number(sku.taxRate) * 100), hsn: sku.hsn,
+          reorderLevel: Number(sku.reorderLevel), ...(sku.skuId && { isArchived: sku.isArchived }),
+        })) }),
+      }
+
+      try {
+        if (productId) {
+          await workspaceMutation(`/products/${encodeURIComponent(productId)}`, 'PATCH', body)
+        } else {
+          await workspaceMutation('/products', 'POST', body)
+        }
+      } catch (failure) {
+        if (failure instanceof AuthRequestError &&
+          (failure.code === 'PHOTO_UPLOAD_USED' || failure.code === 'PHOTO_UPLOAD_NOT_FOUND' || failure.code === 'PHOTO_UPLOAD_MISSING')) {
+          setPendingUpload(null)
+        }
+        throw failure
+      }
+    })
     if (success) navigateWithSuccess(productId ? `/app/products/${encodeURIComponent(productId)}` : '/app/products', productId ? 'Product and variants saved.' : 'Product added.')
   }
+
+  const displayedPhoto = previewUrl || (!removePhoto ? product?.photoUrl : null)
+  const canRemovePhoto = Boolean(selectedFile || (!removePhoto && product?.hasPhoto))
 
   return (
     <FeaturePage title={productId ? 'Edit product' : 'Add product'} intro="Product details and pricing are shared across your shop locations. Opening stock is recorded separately.">
@@ -322,6 +479,67 @@ function ProductEditor({ product, existingSkus }: { product?: Product; existingS
           <div className="field"><label htmlFor="product-unit">Unit</label><input id="product-unit" required maxLength={40} value={unit} onChange={(event) => setUnit(event.target.value)} placeholder="piece, kg, pack…" /></div>
           <div className="field"><label htmlFor="product-description">Description</label><input id="product-description" maxLength={1000} value={description} onChange={(event) => setDescription(event.target.value)} /></div>
         </div>
+        <fieldset className="operation-attributes">
+          <legend>Product photo (optional)</legend>
+          <div className="product-photo-field">
+            <ProductPhotoBox
+              src={displayedPhoto}
+              alt={displayedPhoto ? `${name || product?.name || 'Product'} preview` : ''}
+              className="product-photo-preview"
+              placeholderLabel="No photo"
+            />
+            <div className="product-photo-controls">
+              <input
+                ref={fileInputRef}
+                id="product-photo-input"
+                aria-label="Choose photo"
+                className="visually-hidden"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                disabled={action.pending}
+                onChange={handlePhotoChange}
+              />
+              <div className="product-photo-actions">
+                <button
+                  className="button"
+                  type="button"
+                  disabled={action.pending}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Choose photo
+                </button>
+                {canRemovePhoto && (
+                  <button
+                    className="button remove"
+                    type="button"
+                    disabled={action.pending}
+                    onClick={handleRemovePhoto}
+                  >
+                    Remove photo
+                  </button>
+                )}
+                {removePhoto && product?.hasPhoto && !selectedFile && (
+                  <button
+                    className="button"
+                    type="button"
+                    disabled={action.pending}
+                    onClick={() => setRemovePhoto(false)}
+                  >
+                    Keep existing photo
+                  </button>
+                )}
+              </div>
+              <p className="operation-hint">
+                {selectedFile
+                  ? `Selected: ${selectedFile.name}`
+                  : removePhoto && product?.hasPhoto
+                    ? 'Current photo will be removed when you save.'
+                    : 'JPEG, PNG, or WebP up to 5 MB.'}
+              </p>
+              {photoError && <p className="form-status" role="alert">{photoError}</p>}
+            </div>
+          </div>
+        </fieldset>
         <fieldset className="operation-attributes">
           <legend>Product attributes</legend>
           <div className="operation-form-grid">{attributeFields.map((field) => (
@@ -408,8 +626,18 @@ export function ProductDetail({ productId, canManage, canAdjust, canSeeCosts, ca
       actions={product && canManage && <>{!product.isArchived && <a className="button" href={`/app/products/${encodeURIComponent(productId)}/edit`}>Edit</a>}<button className={`button ${product.isArchived ? 'add' : 'remove'}`} type="button" disabled={action.pending} onClick={() => void archive()}>{action.pending ? 'Saving…' : product.isArchived ? 'Restore product' : 'Archive product'}</button></>}>
       <ErrorNotice message={remote.error} retry={remote.refresh} />
       {remote.loading ? <LoadingNotice /> : product && remote.data ? <>
-        {product.description && <p className="operation-description">{product.description}</p>}
-        {Object.keys(product.attributes ?? {}).length > 0 && <dl className="operation-attributes-list">{Object.entries(product.attributes).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>}
+        <div className="product-detail-overview">
+          <ProductPhotoBox
+            src={product.photoUrl}
+            alt={product.photoUrl ? product.name : ''}
+            className="product-photo-detail"
+            placeholderLabel="No photo"
+          />
+          <div className="product-detail-summary">
+            {product.description && <p className="operation-description">{product.description}</p>}
+            {Object.keys(product.attributes ?? {}).length > 0 && <dl className="operation-attributes-list">{Object.entries(product.attributes).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>}
+          </div>
+        </div>
         <h3 className="operation-subheading">Sellable SKUs</h3>
         <TableFrame><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">SKU</th><th scope="col" role="columnheader">Barcode</th><th scope="col" role="columnheader">Price</th>{canSeeCosts && <th scope="col" role="columnheader">Cost</th>}<th scope="col" role="columnheader">On hand</th><th scope="col" role="columnheader">Status</th>{canAdjust && <th scope="col" role="columnheader">Stock actions</th>}</tr></thead><tbody role="rowgroup">
           {remote.data.skus.map((sku) => <tr role="row" key={sku._id}>

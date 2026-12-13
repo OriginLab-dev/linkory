@@ -17,10 +17,12 @@ import { invalid, isDuplicateKey, record, text } from "./workspace-data.js";
 import { AuthError, authErrorHandler } from "./workspace-auth.js";
 import type { RequireAuth, WorkspaceLocals } from "./workspace-auth.js";
 
+import type { ProductPhotoStore } from "./product-photos.js";
+
 type Database = NonNullable<Connection["db"]>;
 type Id = Types.ObjectId;
 
-export async function createWorkspaceRouter(db: Database, requireAuth: RequireAuth) {
+export async function createWorkspaceRouter(db: Database, requireAuth: RequireAuth, photoStore?: ProductPhotoStore) {
   const locations = db.collection<{ _id: Id; shopId: Id; name: string; isMain: boolean }>("locations");
   await Promise.all([
     initializeCatalogIndexes(db), initializeInventoryIndexes(db), initializeSalesIndexes(db),
@@ -130,7 +132,7 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
     );
     res.status(204).end();
   });
-  router.use(createCatalogRouter(db, requireAuth));
+  router.use(createCatalogRouter(db, requireAuth, photoStore));
   router.use(createInventoryRouter(db, requireAuth));
   router.use(createTransferRouter(db, requireAuth));
   router.use(createStockCountRouter(db, requireAuth));
