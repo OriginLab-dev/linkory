@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import express from "express";
 import mongoose from "mongoose";
+import sharp from "sharp";
+import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import {
+  createB2S3Client,
+  finalPhotoKey,
+  getB2EndpointOrigin,
+  isAllowedPhotoMime,
+  MAX_PRODUCT_PHOTO_BYTES,
+  pendingPhotoKey,
+  validateDecodedImage,
+} from "../dist/product-photos.js";
+import { createCatalogRouter } from "../dist/catalog.js";
+import { authErrorHandler } from "../dist/workspace-auth.js";
 import {
   generateFallbackSummary,
   isRetryableProviderStatus,
@@ -392,4 +409,203 @@ test("Phase 9.14: AI regression suite scores numeric accuracy separately from he
   }
   assert.equal(numericScore, cases.length);
   assert.equal(structureScore, cases.length);
+});
+
+test("Product photos: decoder rejects fake headers, invalid formats, empty and oversized buffers", async () => {
+  const base = sharp({ create: { width: 4, height: 4, channels: 3, background: { r: 30, g: 140, b: 220 } } });
+  const [jpegBuf, pngBuf, webpBuf] = await Promise.all([
+    base.clone().jpeg().toBuffer(),
+    base.clone().png().toBuffer(),
+    base.clone().webp().toBuffer(),
+  ]);
+
+  assert.deepEqual(await validateDecodedImage(jpegBuf), { contentType: "image/jpeg", width: 4, height: 4 });
+  assert.deepEqual(await validateDecodedImage(pngBuf), { contentType: "image/png", width: 4, height: 4 });
+  assert.deepEqual(await validateDecodedImage(webpBuf), { contentType: "image/webp", width: 4, height: 4 });
+
+  // Fake PNG header followed by garbage must fail decoder validation.
+  const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("not-an-image")]);
+  await assert.rejects(() => validateDecodedImage(fakePng), { code: "INVALID_PHOTO" });
+  await assert.rejects(() => validateDecodedImage(Buffer.from("<svg><script>alert(1)</script></svg>")), { code: "INVALID_PHOTO" });
+  await assert.rejects(() => validateDecodedImage(Buffer.alloc(0)), { code: "PHOTO_EMPTY" });
+  await assert.rejects(() => validateDecodedImage(Buffer.alloc(MAX_PRODUCT_PHOTO_BYTES + 1)), { code: "PHOTO_TOO_LARGE" });
+});
+
+test("Product photos: B2 S3 presigned URLs use forcePathStyle without forced checksum query params", async () => {
+  const shopId = new mongoose.Types.ObjectId();
+  const productId = new mongoose.Types.ObjectId();
+  const uploadId = randomUUID();
+  assert.equal(isAllowedPhotoMime("image/jpeg"), true);
+  assert.equal(isAllowedPhotoMime("image/svg+xml"), false);
+  assert.equal(getB2EndpointOrigin(), "https://s3.us-east-005.backblazeb2.com");
+
+  const pendingKey = pendingPhotoKey(shopId, uploadId, "image/png");
+  const finalKey = finalPhotoKey(shopId, productId, "image/png");
+  assert.equal(pendingKey, `pending/${shopId.toHexString()}/${uploadId}.png`);
+  assert.match(finalKey, new RegExp(`^shops/${shopId.toHexString()}/products/${productId.toHexString()}/[0-9a-f-]+\\.png$`));
+
+  const client = createB2S3Client({
+    bucket: "linkory-product-photos-pritam",
+    endpoint: "https://s3.us-east-005.backblazeb2.com",
+    region: "us-east-005",
+    keyId: "test-key-id",
+    applicationKey: "test-app-key",
+  });
+  const putUrl = await getSignedUrl(
+    client,
+    new PutObjectCommand({ Bucket: "linkory-product-photos-pritam", Key: pendingKey, ContentType: "image/png" }),
+    { expiresIn: 300 },
+  );
+  const getUrl = await getSignedUrl(
+    client,
+    new GetObjectCommand({ Bucket: "linkory-product-photos-pritam", Key: finalKey, VersionId: "v-123" }),
+    { expiresIn: 60 },
+  );
+  const parsedPut = new URL(putUrl);
+  assert.equal(parsedPut.origin, "https://s3.us-east-005.backblazeb2.com");
+  assert.equal(parsedPut.pathname, `/linkory-product-photos-pritam/${pendingKey}`);
+  assert.equal(parsedPut.searchParams.has("x-amz-checksum-crc32"), false);
+  assert.match(getUrl, /versionId=v-123/);
+});
+
+test("Product photos: upload grant and authenticated photo serving enforce shop, role, and visibility", async (t) => {
+  const shopA = new mongoose.Types.ObjectId();
+  const shopB = new mongoose.Types.ObjectId();
+  const activeProductId = new mongoose.Types.ObjectId();
+  const archivedProductId = new mongoose.Types.ObjectId();
+  const uploadRecords = [];
+  const productDocs = [
+    {
+      _id: activeProductId,
+      shopId: shopA,
+      name: "Active Product",
+      category: "Test",
+      unit: "piece",
+      hasVariants: false,
+      isArchived: false,
+      photo: { key: `shops/${shopA.toHexString()}/products/${activeProductId.toHexString()}/pic.png`, versionId: "ver-1" },
+      updatedAt: new Date(),
+    },
+    {
+      _id: archivedProductId,
+      shopId: shopA,
+      name: "Archived Product",
+      category: "Test",
+      unit: "piece",
+      hasVariants: false,
+      isArchived: true,
+      photo: { key: `shops/${shopA.toHexString()}/products/${archivedProductId.toHexString()}/pic.png`, versionId: "ver-2" },
+      updatedAt: new Date(),
+    },
+  ];
+
+  const mockDb = {
+    collection(name) {
+      if (name === "productPhotoUploads") {
+        return {
+          insertOne: async (doc) => { uploadRecords.push(doc); return { insertedId: doc._id }; },
+        };
+      }
+      if (name === "products") {
+        return {
+          findOne: async (filter) => productDocs.find((p) =>
+            p._id.equals(filter._id) &&
+            p.shopId.equals(filter.shopId) &&
+            (filter.isArchived === undefined || p.isArchived === filter.isArchived),
+          ) ?? null,
+        };
+      }
+      return {};
+    },
+  };
+
+  let currentActor = { shopId: shopA, role: "owner" };
+  const requireAuth = (opts = {}) => (_req, res, next) => {
+    if (opts.role && opts.role !== currentActor.role) {
+      res.status(403).json({ code: "FORBIDDEN", message: "Forbidden" });
+      return;
+    }
+    res.locals.workspace = {
+      userId: new mongoose.Types.ObjectId(),
+      membershipId: new mongoose.Types.ObjectId(),
+      shopId: currentActor.shopId,
+      role: currentActor.role,
+      permissions: {},
+      assignedLocationIds: [],
+    };
+    next();
+  };
+
+  const mockStore = {
+    isConfigured: () => true,
+    createPresignedPut: async (key) => `https://s3.us-east-005.backblazeb2.com/linkory-product-photos-pritam/${key}?signed=put`,
+    getObjectBytes: async () => ({ bytes: Buffer.alloc(0) }),
+    putFinalObject: async () => ({ versionId: "v1" }),
+    createPresignedGet: async (key, versionId) => `https://s3.us-east-005.backblazeb2.com/linkory-product-photos-pritam/${key}?versionId=${versionId}&signed=get`,
+    deleteObject: async () => {},
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use("/workspace", createCatalogRouter(mockDb, requireAuth, mockStore));
+  app.use(authErrorHandler);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/workspace`;
+
+  // Worker cannot request upload URL.
+  currentActor = { shopId: shopA, role: "worker" };
+  const workerUpload = await fetch(`${base}/products/photo-upload`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ contentType: "image/png", size: 1024 }),
+  });
+  assert.equal(workerUpload.status, 403);
+
+  // Invalid type or oversized file rejected.
+  currentActor = { shopId: shopA, role: "owner" };
+  const badType = await fetch(`${base}/products/photo-upload`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ contentType: "image/svg+xml", size: 1024 }),
+  });
+  assert.equal(badType.status, 422);
+
+  const tooBig = await fetch(`${base}/products/photo-upload`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ contentType: "image/png", size: MAX_PRODUCT_PHOTO_BYTES + 1 }),
+  });
+  assert.equal(tooBig.status, 422);
+
+  // Owner gets shop-scoped pending upload key and signed PUT URL.
+  const grantRes = await fetch(`${base}/products/photo-upload`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ contentType: "image/png", size: 2048 }),
+  });
+  assert.equal(grantRes.status, 201);
+  const grant = await grantRes.json();
+  assert.ok(grant.uploadId);
+  assert.match(grant.uploadUrl, new RegExp(`pending/${shopA.toHexString()}/${grant.uploadId}\\.png`));
+  assert.equal(uploadRecords.length, 1);
+
+  // Authenticated photo serving redirects for same-shop active product, blocks cross-shop and archived for workers.
+  const ownerGet = await fetch(`${base}/products/${activeProductId.toHexString()}/photo`, { redirect: "manual" });
+  assert.equal(ownerGet.status, 302);
+  assert.match(ownerGet.headers.get("location"), /versionId=ver-1&signed=get/);
+
+  const ownerArchivedGet = await fetch(`${base}/products/${archivedProductId.toHexString()}/photo`, { redirect: "manual" });
+  assert.equal(ownerArchivedGet.status, 302);
+
+  currentActor = { shopId: shopA, role: "worker" };
+  const workerActiveGet = await fetch(`${base}/products/${activeProductId.toHexString()}/photo`, { redirect: "manual" });
+  assert.equal(workerActiveGet.status, 302);
+  const workerArchivedGet = await fetch(`${base}/products/${archivedProductId.toHexString()}/photo`, { redirect: "manual" });
+  assert.equal(workerArchivedGet.status, 404);
+
+  currentActor = { shopId: shopB, role: "owner" };
+  const crossShopGet = await fetch(`${base}/products/${activeProductId.toHexString()}/photo`, { redirect: "manual" });
+  assert.equal(crossShopGet.status, 404);
 });

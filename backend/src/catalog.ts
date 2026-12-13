@@ -1,8 +1,20 @@
+import { randomUUID } from "node:crypto";
 import { named, newest, pageFilter, pageOrder, pageSize, received, takePage } from "./workspace-pagination.js";
 import type { Order } from "./workspace-pagination.js";
 import { balanceMilli, mongoMilli, movementQuantities, receiptQuantities, toUnits } from "./inventory-units.js";
 import type { MovementQuantities, StockBalance } from "./inventory-units.js";
 import type { Receipt } from "./inventory.js";
+import {
+  createB2ProductPhotoStore,
+  finalPhotoKey,
+  isAllowedPhotoMime,
+  MAX_PRODUCT_PHOTO_BYTES,
+  pendingPhotoKey,
+  PHOTO_UPLOAD_TTL_SECONDS,
+  PHOTO_VIEW_TTL_SECONDS,
+  validateDecodedImage,
+} from "./product-photos.js";
+import type { ProductPhotoStore, ProductPhotoUploadDoc, StoredProductPhoto } from "./product-photos.js";
 import mongoose from "mongoose";
 import { Router } from "express";
 import type { Filter } from "mongodb";
@@ -25,6 +37,7 @@ type Product = {
   description?: string;
   attributes: Record<string, string>;
   hasVariants: boolean;
+  photo?: StoredProductPhoto;
   isArchived: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -82,6 +95,7 @@ export async function initializeCatalogIndexes(db: Database) {
   const products = db.collection<Product>("products");
   const skus = db.collection<Sku>("skus");
   const suppliers = db.collection<Supplier>("suppliers");
+  const photoUploads = db.collection<ProductPhotoUploadDoc>("productPhotoUploads");
   await Promise.all([
     products.createIndex({ shopId: 1, isArchived: 1, name: 1 }),
     products.createIndex({ shopId: 1, category: 1 }),
@@ -92,6 +106,8 @@ export async function initializeCatalogIndexes(db: Database) {
     ),
     skus.createIndex({ shopId: 1, productId: 1 }),
     suppliers.createIndex({ shopId: 1, isArchived: 1, name: 1 }),
+    photoUploads.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    photoUploads.createIndex({ shopId: 1, status: 1 }),
   ]);
 }
 
@@ -154,6 +170,17 @@ function hideCost(sku: Sku, allowed: boolean) {
   return visible;
 }
 
+function publicProduct<T extends { _id: Id; photo?: StoredProductPhoto; updatedAt: Date }>(product: T) {
+  const { photo, ...visible } = product;
+  const hasPhoto = Boolean(photo?.key);
+  const cacheBust = photo?.versionId || String(product.updatedAt.getTime());
+  return {
+    ...visible,
+    hasPhoto,
+    photoUrl: hasPhoto ? `/api/workspace/products/${product._id.toHexString()}/photo?v=${encodeURIComponent(cacheBust)}` : null,
+  };
+}
+
 function supplierFields(body: Record<string, unknown>, partial = false) {
   const result: Record<string, string> = {};
   const fields = [
@@ -176,7 +203,11 @@ function supplierFields(body: Record<string, unknown>, partial = false) {
   return result;
 }
 
-export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
+export function createCatalogRouter(
+  db: Database,
+  requireAuth: RequireAuth,
+  photoStore: ProductPhotoStore = createB2ProductPhotoStore(),
+) {
   const router = Router();
   const products = db.collection<Product>("products");
   const skus = db.collection<Sku>("skus");
@@ -184,6 +215,78 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
   const balances = db.collection<StockBalance>("inventoryBalances");
   const movements = db.collection<Movement>("inventoryMovements");
   const receipts = db.collection<Receipt>("stockReceipts");
+  const photoUploads = db.collection<ProductPhotoUploadDoc>("productPhotoUploads");
+
+  async function bestEffortDelete(key: string, versionId?: string) {
+    try {
+      await photoStore.deleteObject(key, versionId || undefined);
+    } catch {
+      // Cleanup errors after transaction commit/rollback must not break the request.
+    }
+  }
+
+  function parsePhotoUploadId(raw: unknown): string | undefined {
+    if (raw === undefined || raw === null || raw === "") return undefined;
+    if (typeof raw !== "string" || !/^[a-f0-9-]{16,64}$/i.test(raw.trim())) {
+      invalid("photoUploadId", "Upload a valid product photo before saving.");
+    }
+    return raw.trim();
+  }
+
+  async function prepareFinalPhoto(uploadId: string, shopId: Id, productId: Id) {
+    const uploadDoc = await photoUploads.findOne({ _id: uploadId, shopId });
+    if (!uploadDoc) {
+      throw new AuthError(404, "PHOTO_UPLOAD_NOT_FOUND", "Uploaded photo was not found for this shop. Upload it again.");
+    }
+    if (uploadDoc.status !== "pending" || uploadDoc.expiresAt <= new Date()) {
+      throw new AuthError(409, "PHOTO_UPLOAD_USED", "This uploaded photo has already been used or expired. Upload a new photo.");
+    }
+    const pending = await photoStore.getObjectBytes(uploadDoc.pendingKey, MAX_PRODUCT_PHOTO_BYTES);
+    const decoded = await validateDecodedImage(pending.bytes);
+    const finalKey = finalPhotoKey(shopId, productId, decoded.contentType);
+    const { versionId } = await photoStore.putFinalObject(finalKey, pending.bytes, decoded.contentType);
+    return {
+      finalPhoto: { key: finalKey, versionId } satisfies StoredProductPhoto,
+      pendingKey: uploadDoc.pendingKey,
+      pendingVersionId: pending.versionId,
+    };
+  }
+
+  router.post("/products/photo-upload", requireAuth({ role: "owner" }), async (req, res) => {
+    const scope = res.locals.workspace;
+    const body = record(req.body);
+    if (!isAllowedPhotoMime(body.contentType)) {
+      invalid("contentType", "Choose a JPEG, PNG, or WebP image.");
+    }
+    if (typeof body.size !== "number" || !Number.isInteger(body.size) || body.size < 1 || body.size > MAX_PRODUCT_PHOTO_BYTES) {
+      invalid("size", "Product photo must be 5 MB or smaller.");
+    }
+    if (!photoStore.isConfigured()) {
+      throw new AuthError(503, "PHOTO_STORAGE_UNAVAILABLE", "Product photo storage is not configured.");
+    }
+    const uploadId = randomUUID();
+    const pendingKey = pendingPhotoKey(scope.shopId, uploadId, body.contentType);
+    const uploadUrl = await photoStore.createPresignedPut(pendingKey, body.contentType, PHOTO_UPLOAD_TTL_SECONDS);
+    const now = new Date();
+    await photoUploads.insertOne({
+      _id: uploadId,
+      shopId: scope.shopId,
+      pendingKey,
+      contentType: body.contentType,
+      declaredSize: body.size,
+      status: "pending",
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000),
+    });
+    res.status(201).json({
+      uploadId,
+      uploadUrl,
+      method: "PUT",
+      headers: { "Content-Type": body.contentType },
+      maxBytes: MAX_PRODUCT_PHOTO_BYTES,
+      expiresInSeconds: PHOTO_UPLOAD_TTL_SECONDS,
+    });
+  });
 
   router.get("/products", requireAuth(), async (req, res) => {
     const scope = res.locals.workspace;
@@ -238,9 +341,29 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
       categories: categories.filter(Boolean).sort((a, b) => a.localeCompare(b)),
       ...page,
       products: data.map((product) => ({
-        ...product, skus: product.skus.map((sku) => hideCost(sku, costAllowed(scope))),
+        ...publicProduct(product), skus: product.skus.map((sku) => hideCost(sku, costAllowed(scope))),
       })),
     });
+  });
+
+  router.get("/products/:id/photo", requireAuth(), async (req, res) => {
+    const scope = res.locals.workspace;
+    const productId = identifier(req.params.id, "id");
+    const product = await products.findOne({
+      _id: productId,
+      shopId: scope.shopId,
+      ...(scope.role !== "owner" && { isArchived: false }),
+    });
+    if (!product || !product.photo?.key) {
+      throw new AuthError(404, "PHOTO_NOT_FOUND", "This product photo is not available.");
+    }
+    const signedUrl = await photoStore.createPresignedGet(
+      product.photo.key,
+      product.photo.versionId || undefined,
+      PHOTO_VIEW_TTL_SECONDS,
+    );
+    res.set("Cache-Control", "private, max-age=30");
+    res.redirect(302, signedUrl);
   });
 
   router.get("/products/:id", requireAuth(), async (req, res) => {
@@ -276,7 +399,7 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
     const openedSkuIds = new Set(openingRows.map(({ skuId }) => skuId.toHexString()));
     res.json({
       location: { id: location._id, name: location.name },
-      product,
+      product: publicProduct(product),
       skus: skuRows.map((sku) => ({
         ...hideCost(sku, costAllowed(scope)),
         quantity: quantityBySku.get(sku._id.toHexString()) ?? 0,
@@ -313,10 +436,14 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
     if (new Set(skuValuesList.map(({ skuCode }) => skuCode)).size !== skuValuesList.length) {
       invalid("skus", "Each SKU code must be unique.");
     }
+    const photoUploadId = parsePhotoUploadId(body.photoUploadId);
     const now = new Date();
+    const productId = new mongoose.Types.ObjectId();
+    const preparedPhoto = photoUploadId ? await prepareFinalPhoto(photoUploadId, scope.shopId, productId) : undefined;
     const product: Product = {
-      _id: new mongoose.Types.ObjectId(), shopId: scope.shopId, name, category, unit,
+      _id: productId, shopId: scope.shopId, name, category, unit,
       ...(description && { description }),
+      ...(preparedPhoto && { photo: preparedPhoto.finalPhoto }),
       attributes: attributes(body.attributes), hasVariants, isArchived: false, createdAt: now, updatedAt: now,
     };
     const skuDocs: Sku[] = skuValuesList.map((values) => ({
@@ -330,14 +457,26 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
     }));
     try {
       await mongoose.connection.transaction(async (session) => {
+        if (photoUploadId && preparedPhoto) {
+          const consumed = await photoUploads.findOneAndUpdate(
+            { _id: photoUploadId, shopId: scope.shopId, status: "pending" },
+            { $set: { status: "consumed", productId, finalKey: preparedPhoto.finalPhoto.key, consumedAt: now } },
+            { session },
+          );
+          if (!consumed) {
+            throw new AuthError(409, "PHOTO_UPLOAD_USED", "This uploaded photo has already been used. Upload a new photo.");
+          }
+        }
         await products.insertOne(product, { session });
         await skus.insertMany(skuDocs, { session });
       });
     } catch (error) {
+      if (preparedPhoto) await bestEffortDelete(preparedPhoto.finalPhoto.key, preparedPhoto.finalPhoto.versionId);
       if (isDuplicateKey(error)) throw new AuthError(409, "CATALOG_VALUE_IN_USE", "A SKU code or barcode is already in use in this shop.");
       throw error;
     }
-    res.status(201).json({ product, skus: skuDocs });
+    if (preparedPhoto) await bestEffortDelete(preparedPhoto.pendingKey, preparedPhoto.pendingVersionId);
+    res.status(201).json({ product: publicProduct(product), skus: skuDocs });
   });
 
   router.patch("/products/:id", requireAuth({ role: "owner" }), async (req, res) => {
@@ -358,6 +497,14 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
       if (typeof body.isArchived !== "boolean") invalid("isArchived", "Choose a valid archive state.");
       changes.isArchived = body.isArchived;
     }
+    if (body.removePhoto !== undefined && typeof body.removePhoto !== "boolean") {
+      invalid("removePhoto", "Choose a valid photo removal option.");
+    }
+    const removePhoto = body.removePhoto === true;
+    const photoUploadId = parsePhotoUploadId(body.photoUploadId);
+    if (photoUploadId && removePhoto) {
+      invalid("photoUploadId", "Choose either uploading a new photo or removing the current photo.");
+    }
     let skuChanges: unknown[] | undefined;
     if (body.skus !== undefined) {
       if (!Array.isArray(body.skus) || body.skus.length < 1 || body.skus.length > 100) {
@@ -366,16 +513,50 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
       skuChanges = body.skus;
     }
     if (skuChanges && changes.isArchived !== undefined) invalid("skus", "Archive or restore the product separately from SKU changes.");
-    if (!skuChanges && Object.keys(changes).length === 1) invalid("body", "Enter at least one product or SKU change.");
+    if (!skuChanges && !photoUploadId && !removePhoto && Object.keys(changes).length === 1) {
+      invalid("body", "Enter at least one product or SKU change.");
+    }
+
+    const existingBefore = await products.findOne({ _id: productId, shopId: scope.shopId });
+    if (!existingBefore) throw new AuthError(404, "PRODUCT_NOT_FOUND", "That product is not available in this shop.");
+    if (existingBefore.isArchived && changes.isArchived !== false) {
+      invalid("isArchived", "Restore this product before editing it.");
+    }
+
+    const preparedPhoto = photoUploadId ? await prepareFinalPhoto(photoUploadId, scope.shopId, productId) : undefined;
+    if (preparedPhoto) changes.photo = preparedPhoto.finalPhoto;
+
+    let previousPhotoToDelete: StoredProductPhoto | undefined;
 
     try {
       await mongoose.connection.transaction(async (session) => {
         const current = await products.findOne({ _id: productId, shopId: scope.shopId }, { session });
         if (!current) throw new AuthError(404, "PRODUCT_NOT_FOUND", "That product is not available in this shop.");
         if (current.isArchived && changes.isArchived !== false) invalid("isArchived", "Restore this product before editing it.");
+        if (photoUploadId && preparedPhoto) {
+          const consumed = await photoUploads.findOneAndUpdate(
+            { _id: photoUploadId, shopId: scope.shopId, status: "pending" },
+            { $set: { status: "consumed", productId, finalKey: preparedPhoto.finalPhoto.key, consumedAt: changes.updatedAt } },
+            { session },
+          );
+          if (!consumed) {
+            throw new AuthError(409, "PHOTO_UPLOAD_USED", "This uploaded photo has already been used. Upload a new photo.");
+          }
+          if (current.photo?.key) previousPhotoToDelete = current.photo;
+        } else if (removePhoto && current.photo?.key) {
+          previousPhotoToDelete = current.photo;
+        }
+
         const targetHasVariants = changes.hasVariants ?? current.hasVariants;
         const skuScope = { shopId: scope.shopId, productId };
-        await products.updateOne({ _id: productId, shopId: scope.shopId }, { $set: changes }, { session });
+        await products.updateOne(
+          { _id: productId, shopId: scope.shopId },
+          {
+            $set: changes,
+            ...(removePhoto && { $unset: { photo: "" } }),
+          },
+          { session },
+        );
         if (changes.isArchived === true) return;
 
         const seenIds = new Set<string>();
@@ -423,9 +604,13 @@ export function createCatalogRouter(db: Database, requireAuth: RequireAuth) {
         if (targetHasVariants && active.some((sku) => !sku.variantLabel?.trim())) invalid("variantLabel", "Enter a label for each active variant.");
       });
     } catch (error) {
+      if (preparedPhoto) await bestEffortDelete(preparedPhoto.finalPhoto.key, preparedPhoto.finalPhoto.versionId);
       if (isDuplicateKey(error)) throw new AuthError(409, "CATALOG_VALUE_IN_USE", "A SKU code or barcode is already in use in this shop.");
       throw error;
     }
+
+    if (preparedPhoto) await bestEffortDelete(preparedPhoto.pendingKey, preparedPhoto.pendingVersionId);
+    if (previousPhotoToDelete) await bestEffortDelete(previousPhotoToDelete.key, previousPhotoToDelete.versionId);
     res.json({ success: true });
   });
 

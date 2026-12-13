@@ -1052,4 +1052,186 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     }
   });
 
+  await t.test("product photos support preview, direct upload, retry preservation, edit preservation, removal, and role access", { timeout: 90_000 }, async () => {
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const pngBuffer = Buffer.from(pngBase64, "base64");
+    const productId = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    const noPhotoProductId = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    let hasPhoto = false;
+    let role = "owner";
+    let failFirstCreate = true;
+    const uploadGrantRequests = [];
+    const b2Puts = [];
+    const productPosts = [];
+    const productPatches = [];
+
+    const makeProduct = (id, name, skuCode, withPhoto) => ({
+      _id: id,
+      name,
+      category: "Beverages",
+      unit: "bottle",
+      description: "Cold brew",
+      attributes: {},
+      hasVariants: false,
+      hasPhoto: withPhoto,
+      photoUrl: withPhoto ? `/api/workspace/products/${id}/photo?v=1` : null,
+      isArchived: false,
+      skus: [{
+        _id: `${id.slice(0, 20)}0001`,
+        productId: id,
+        skuCode,
+        sellingPriceMinor: 12000,
+        reorderLevel: 2,
+        isArchived: false,
+        quantity: 5,
+        status: "in_stock",
+      }],
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    try {
+      await page.route("https://mock-b2.test/**", async (route) => {
+        b2Puts.push({
+          url: route.request().url(),
+          method: route.request().method(),
+          contentType: route.request().headers()["content-type"],
+        });
+        await route.fulfill({ status: 200, body: "" });
+      });
+
+      await page.route("**/api/**", async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const respond = (json, status = 200) => route.fulfill({ json, status });
+        if (url.pathname === "/api/auth/me") {
+          return respond({
+            type: "workspace",
+            user: { id: "user-1", fullName: role === "owner" ? "Test owner" : "Test worker" },
+            shop: { id: "shop-1", displayName: "Test shop", locationCount: 1, ...(role === "owner" && { shopCode: "TEST" }) },
+            membership: {
+              role,
+              permissions: { pos: true, adjustStock: false, viewReports: role === "owner", receiveStock: role === "owner" },
+              assignedLocationIds: [location.id],
+            },
+          });
+        }
+        if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+        if (url.pathname === "/api/workspace/notifications") {
+          return respond({ alerts: [], count: 0, lowCount: 0, outCount: 0, transferCount: 0, limit: 100, hasMore: false, location });
+        }
+        if (url.pathname === "/api/workspace/products/photo-upload" && request.method() === "POST") {
+          uploadGrantRequests.push(request.postDataJSON());
+          return respond({
+            uploadId: `upload-${uploadGrantRequests.length}`,
+            uploadUrl: `https://mock-b2.test/pending/shop-1/upload-${uploadGrantRequests.length}.png`,
+            method: "PUT",
+            headers: { "Content-Type": request.postDataJSON().contentType },
+            maxBytes: 5 * 1024 * 1024,
+            expiresInSeconds: 300,
+          }, 201);
+        }
+        if (url.pathname === `/api/workspace/products/${productId}/photo`) {
+          return route.fulfill({ status: 200, contentType: "image/png", body: pngBuffer });
+        }
+        if (url.pathname === `/api/workspace/products/${productId}` && request.method() === "GET") {
+          const product = makeProduct(productId, "Iced Coffee", "COF-1", hasPhoto);
+          return respond({ location, product, skus: product.skus, movements: [] });
+        }
+        if (url.pathname === `/api/workspace/products/${productId}` && request.method() === "PATCH") {
+          const body = request.postDataJSON();
+          productPatches.push(body);
+          if (body.photoUploadId) hasPhoto = true;
+          if (body.removePhoto) hasPhoto = false;
+          return respond({ success: true });
+        }
+        if (url.pathname === "/api/workspace/products" && request.method() === "POST") {
+          const body = request.postDataJSON();
+          productPosts.push(body);
+          if (failFirstCreate) {
+            failFirstCreate = false;
+            return respond({ code: "CATALOG_VALUE_IN_USE", message: "A SKU code is already in use." }, 409);
+          }
+          if (body.photoUploadId) hasPhoto = true;
+          const product = makeProduct(productId, body.name, body.skus[0].skuCode, hasPhoto);
+          return respond({ product, skus: product.skus }, 201);
+        }
+        if (url.pathname === "/api/workspace/products" && request.method() === "GET") {
+          return respond({
+            location,
+            categories: ["Beverages"],
+            products: [
+              makeProduct(productId, "Iced Coffee", "COF-1", hasPhoto),
+              makeProduct(noPhotoProductId, "Plain Water", "WAT-1", false),
+            ],
+          });
+        }
+        return respond({ message: "Unexpected route" }, 404);
+      });
+
+      // Add product flow with local preview + retry preserving entered fields and selected photo.
+      await page.goto(origin + "/app/products/new");
+      await page.getByLabel("Product name").fill("Iced Coffee");
+      await page.getByLabel("Category").fill("Beverages");
+      await page.getByLabel("SKU code").fill("COF-1");
+      await page.getByLabel("Selling price (₹)").fill("120");
+      await page.getByLabel("Choose photo").setInputFiles({
+        name: "coffee.png",
+        mimeType: "image/png",
+        buffer: pngBuffer,
+      });
+      await page.getByText("Selected: coffee.png").waitFor();
+      await page.getByRole("img", { name: "Iced Coffee preview" }).waitFor();
+      await audit(page, "#workspace-content", 1440);
+
+      await page.getByRole("button", { name: "Save product" }).click();
+      await page.getByText("A SKU code is already in use.").waitFor();
+      assert.equal(await page.getByLabel("Product name").inputValue(), "Iced Coffee");
+      await page.getByText("Selected: coffee.png").waitFor();
+
+      await page.getByRole("button", { name: "Save product" }).click();
+      await page.getByRole("link", { name: "Iced Coffee" }).waitFor();
+      assert.equal(uploadGrantRequests.length, 1);
+      assert.equal(b2Puts.length, 1);
+      assert.equal(b2Puts[0].method, "PUT");
+      assert.equal(b2Puts[0].contentType, "image/png");
+      assert.equal(productPosts.at(-1).photoUploadId, "upload-1");
+      await audit(page, "#workspace-content", 1440);
+
+      // Detail page shows photo for Iced Coffee.
+      await page.getByRole("link", { name: "Iced Coffee" }).click();
+      await page.getByRole("img", { name: "Iced Coffee" }).waitFor();
+      await audit(page, "#workspace-content", 1440);
+
+      // Edit without changing photo omits photoUploadId and removePhoto.
+      await page.getByRole("link", { name: "Edit" }).click();
+      await page.getByRole("img", { name: "Iced Coffee preview" }).waitFor();
+      await page.getByLabel("Product name").fill("Iced Coffee Large");
+      await page.getByRole("button", { name: "Save product" }).click();
+      await page.getByRole("heading", { name: "Iced Coffee" }).waitFor();
+      assert.equal(productPatches.at(-1).photoUploadId, undefined);
+      assert.equal(productPatches.at(-1).removePhoto, undefined);
+
+      // Remove photo sends removePhoto: true.
+      await page.getByRole("link", { name: "Edit" }).click();
+      await page.getByRole("button", { name: "Remove photo" }).click();
+      await page.getByText("Current photo will be removed when you save.").waitFor();
+      await page.getByRole("button", { name: "Save product" }).click();
+      await page.getByText("No photo").waitFor();
+      assert.equal(productPatches.at(-1).removePhoto, true);
+
+      // Mobile viewport layout & worker role restriction check.
+      await page.setViewportSize({ width: 375, height: 900 });
+      await audit(page, "#workspace-content", 375);
+
+      role = "worker";
+      await page.goto(origin + `/app/products/${productId}`);
+      await page.getByRole("heading", { name: "Iced Coffee" }).waitFor();
+      assert.equal(await page.getByRole("link", { name: "Edit" }).count(), 0);
+      await page.goto(origin + "/app/products/new");
+      await page.getByRole("heading", { name: "Restricted workspace page" }).waitFor();
+    } finally {
+      await page.close();
+    }
+  });
+
 });
