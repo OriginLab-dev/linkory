@@ -674,16 +674,38 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     );
 
     const prompts = [];
-    let summary = "Owner summary: AI-SKU led sales.";
+    let summary = JSON.stringify({
+      headline: "Main location recorded 150 INR net sales across 2 invoices from 2024-03-08 to 2024-03-08.",
+      insights: [
+        "AI-SKU led sales with 150 INR revenue.",
+        "Gross margin was 90 INR.",
+      ],
+      suggestedAction: "Review the Sales report for details.",
+    });
+    let workerSummary = JSON.stringify({
+      headline: "Main location recorded 50 INR net sales across 1 invoice from 2024-03-08 to 2024-03-08.",
+      insights: [
+        "AI-SKU sold 1 unit for 50 INR.",
+        "Cost data is not available for your role.",
+      ],
+      suggestedAction: "Review the Sales report for details.",
+    });
     let failure = "";
     const provider = http.createServer((req, res) => {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
       req.on("end", () => {
-        try { prompts.push(JSON.parse(raw)); } catch { prompts.push(undefined); }
+        let parsedBody;
+        try { parsedBody = JSON.parse(raw); } catch { parsedBody = undefined; }
+        prompts.push(parsedBody);
         if (failure === "error") {
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "upstream failed" }));
+          return;
+        }
+        if (failure === "auth") {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
           return;
         }
         if (failure === "bad-json") {
@@ -691,8 +713,10 @@ test("inventory and checkout transactions on a MongoDB replica set", {
           res.end("not json");
           return;
         }
+        const userText = parsedBody?.messages?.at(-1)?.content ?? "";
+        const reply = userText.includes('"invoices":1') ? workerSummary : summary;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ choices: [{ message: { content: summary } }] }));
+        res.end(JSON.stringify({ choices: [{ message: { content: reply } }] }));
       });
     });
     provider.listen(0, "127.0.0.1");
@@ -718,7 +742,12 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       period: "custom", from: "2024-03-08", to: "2024-03-08", locationId,
     };
     const { data: ownerAnswer } = await owner.api("/workspace/ai/ask", 200, "POST", request);
-    assert.equal(ownerAnswer.answer, summary);
+    assert.match(ownerAnswer.answer, /150 INR/);
+    assert.equal(ownerAnswer.fallback, false);
+    assert.ok(ownerAnswer.answerId);
+    assert.equal(ownerAnswer.figures.current.invoices, 2);
+    assert.equal(ownerAnswer.figures.current.netSales, 150);
+    assert.equal(ownerAnswer.figures.current.grossMargin, 90);
     assert.deepEqual(ownerAnswer.period, { from: "2024-03-08", to: "2024-03-08", timeZone: "Asia/Kolkata" });
     assert.equal(ownerAnswer.scope.userScoped, false);
     assert.equal(ownerAnswer.scope.locationId, locationId);
@@ -727,11 +756,18 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(prompts[0].model, "nvidia/nemotron-3.5-lightning-30b-a3b");
     assert.deepEqual(prompts[0].chat_template_kwargs, { enable_thinking: false });
     const ownerPrompt = prompts[0].messages[1].content;
-    assert.match(ownerPrompt, /"invoices": 2/);
-    assert.match(ownerPrompt, /"netSales": 150/);
-    assert.match(ownerPrompt, /"grossMargin": 90/);
+    assert.match(ownerPrompt, /"invoices":2/);
+    assert.match(ownerPrompt, /"netSales":150/);
+    assert.match(ownerPrompt, /"grossMargin":90/);
     assert.match(ownerPrompt, /AI-SKU/);
     assert.doesNotMatch(ownerPrompt, /customer/i);
+
+    // Explain plan confirms AI sales queries use an index rather than a collection scan.
+    const explain = await db.collection("sales").find({
+      shopId: owner.shopId, locationId: id(locationId),
+      createdAt: { $gte: new Date("2024-03-08T00:00:00Z"), $lt: new Date("2024-03-09T00:00:00Z") },
+    }).explain("executionStats");
+    assert.equal(explain.queryPlanner.winningPlan.stage === "COLLSCAN", false, "sales query must use an index");
 
     await owner.api("/workspace/ai/ask", 200, "POST", request);
     assert.equal(prompts.length, 1, "identical answers are cached");
@@ -741,10 +777,10 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.equal(workerAnswer.scope.locationId, locationId);
     assert.equal(prompts.length, 2);
     const workerPrompt = prompts[1].messages[1].content;
-    assert.match(workerPrompt, /"invoices": 1/);
-    assert.match(workerPrompt, /"netSales": 50/);
-    assert.match(workerPrompt, /"costOfGoods": null/);
-    assert.match(workerPrompt, /"grossMargin": null/);
+    assert.match(workerPrompt, /"invoices":1/);
+    assert.match(workerPrompt, /"netSales":50/);
+    assert.match(workerPrompt, /"costOfGoods":null/);
+    assert.match(workerPrompt, /"grossMargin":null/);
     assert.doesNotMatch(workerPrompt, /customer/i);
 
     const { data: aiBranch } = await owner.api("/workspace/locations", 201, "POST", { name: "AI branch" });
@@ -763,6 +799,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     // Daily limits are per user, per shop-local day and per category. Clear the counters so the
     // numbers below describe only this block.
     const usage = db.collection("aiUsage");
+    const shopUsage = db.collection("aiShopUsage");
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     const ask = (question) => owner.api("/workspace/ai/ask", 200, "POST", { ...request, question });
     const counter = async (category) =>
@@ -770,6 +807,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     assert.ok((await usage.indexes()).some((index) => index.key.expiresAt === 1 && index.expireAfterSeconds === 0),
       "aiUsage is cleaned up through a TTL index");
     await usage.deleteMany({});
+    await shopUsage.deleteMany({});
 
     // Ten typed questions are allowed; the eleventh is refused with the documented error.
     for (let index = 1; index <= 10; index += 1) await ask(`Limit check ${index}: what sold best?`);
@@ -798,31 +836,54 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     const hoursToExpiry = (usageDoc.expiresAt.getTime() - Date.now()) / 3_600_000;
     assert.ok(hoursToExpiry > 47 && hoursToExpiry < 49, `counters expire after about 48 hours: ${hoursToExpiry}`);
 
-    // Provider failures refund the reservation: an error status, an unreadable body and a blank
-    // answer all cost nothing, and the question is not cached so a retry can charge exactly once.
+    // Provider failures refund the reservation and return deterministic fallback when enough data exists.
+    // Transient 5xx retries once (2 provider calls, 1 logical reservation); permanent 401 does not retry.
     await usage.deleteMany({});
-    for (const mode of ["error", "bad-json"]) {
+    await shopUsage.deleteMany({});
+    for (const [mode, expectedCalls] of [["error", 2], ["auth", 1], ["bad-json", 1]]) {
       failure = mode;
-      const failed = await owner.api("/workspace/ai/ask", 503, "POST", {
+      const before = prompts.length;
+      const fallbackRes = await owner.api("/workspace/ai/ask", 200, "POST", {
         ...request, question: `Refund check (${mode}): what sold best?`,
       });
-      assert.equal(failed.data.code, "AI_UNAVAILABLE");
+      assert.equal(fallbackRes.data.fallback, true, `${mode} returns deterministic fallback`);
+      assert.match(fallbackRes.data.answer, /150 INR/);
+      assert.equal(prompts.length - before, expectedCalls, `${mode} retry policy`);
       assert.equal(await counter("ask"), 0, `${mode} failures refund the reservation`);
     }
+    // When only prior-period data exists (current invoices === 0), neither AI nor a useful fallback exists -> 503.
+    failure = "error";
+    const noFallback = await owner.api("/workspace/ai/ask", 503, "POST", {
+      ...request, from: "2024-03-09", to: "2024-03-09", question: "No current data fallback check",
+    });
+    assert.equal(noFallback.data.code, "AI_UNAVAILABLE");
+    assert.equal(await counter("ask"), 0);
+
     failure = "";
     const ownerSummary = summary;
     summary = "";
-    await owner.api("/workspace/ai/ask", 503, "POST", { ...request, question: "Refund check: blank answer" });
+    const blankFallback = await owner.api("/workspace/ai/ask", 200, "POST", {
+      ...request, question: "Refund check: blank answer",
+    });
+    assert.equal(blankFallback.data.fallback, true);
     summary = ownerSummary;
     assert.equal(await counter("ask"), 0, "a blank completion refunds the reservation");
     await ask("Refund check: blank answer");
     assert.equal(await counter("ask"), 1, "the retry of a refunded question charges once");
+
+    // Feedback and reorder alerts endpoints work with scoping.
+    await owner.api("/workspace/ai/feedback", 201, "POST", {
+      answerId: ownerAnswer.answerId, rating: "up", locationId,
+    });
+    const alertsRes = await owner.api(`/workspace/ai/reorder-alerts?locationId=${locationId}`, 200);
+    assert.ok(Array.isArray(alertsRes.data.alerts));
 
     // Automatic summaries have their own allowance of thirty per day.
     const summaryQuestion = "Summarize this week. Mention the top sellers, the busiest day and time, "
       + "the sales change versus last week, and any fast sellers below reorder level.";
     const dayOffset = (days) => new Date(Date.UTC(2024, 2, 8 + days)).toISOString().slice(0, 10);
     await usage.deleteMany({});
+    await shopUsage.deleteMany({});
     await ask("Questions still work next to summaries");
     assert.equal(await counter("ask"), 1);
     for (let index = 0; index < 30; index += 1) {
@@ -839,6 +900,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
     // Two requests racing for the first use of the day both succeed instead of colliding on the
     // counter insert.
     await usage.deleteMany({});
+    await shopUsage.deleteMany({});
     const opening = await Promise.all([1, 2].map((index) =>
       owner.api("/workspace/ai/ask", undefined, "POST", { ...request, question: `Opening race ${index}: what sold best?` })));
     assert.deepEqual(opening.map((result) => result.status), [200, 200]);
@@ -846,6 +908,7 @@ test("inventory and checkout transactions on a MongoDB replica set", {
 
     // Two requests racing for the last use: exactly one is reserved and reaches the provider.
     await usage.deleteMany({});
+    await shopUsage.deleteMany({});
     for (let index = 1; index <= 9; index += 1) await ask(`Race check ${index}: what sold best?`);
     assert.equal(await counter("ask"), 9);
     const callsBeforeRace = prompts.length;

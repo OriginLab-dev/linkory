@@ -29,6 +29,8 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
     locations.createIndex({ shopId: 1, name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } }),
     db.collection("auditEvents").createIndex({ shopId: 1, createdAt: -1, _id: -1 }),
     db.collection("aiUsage").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection("digestDeliveries").createIndex({ shopId: 1, weekKey: 1 }, { unique: true }),
+    db.collection("reorderAlertStates").createIndex({ shopId: 1, locationId: 1, skuId: 1 }, { unique: true }),
   ]);
   const router = Router();
   const allowWrite = await createMongoRateLimiter(db, { windowMs: 60_000, limit: 300 });
@@ -89,6 +91,7 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
       db.collection("shops").findOne({ _id: shopId }, { projection: {
         businessName: 1, displayName: 1, shopCode: 1, shopType: 1, customShopType: 1, currency: 1,
         timeZone: 1, phone: 1, gstin: 1, address: 1, description: 1, taxRateBps: 1, taxMode: 1, receiptFooter: 1,
+        weeklyDigestEnabled: 1,
       } }),
       db.collection("users").findOne({ _id: userId }, { projection: { email: 1, recoveryEmailVerifiedAt: 1 } }),
     ]);
@@ -113,6 +116,18 @@ export async function createWorkspaceRouter(db: Database, requireAuth: RequireAu
       if (!result.matchedCount) throw new AuthError(404, "SHOP_NOT_FOUND", "This shop could not be loaded.");
       if (result.modifiedCount) await recordActivity(db, scope, session, "checkout_updated", "Checkout settings");
     });
+    res.status(204).end();
+  });
+  router.patch("/settings/digest", requireAuth({ role: "owner" }), async (req, res) => {
+    const scope: WorkspaceLocals["workspace"] = res.locals.workspace;
+    const body = record(req.body);
+    if (typeof body.weeklyDigestEnabled !== "boolean") {
+      invalid("weeklyDigestEnabled", "Choose whether to receive the weekly owner summary email.");
+    }
+    await db.collection("shops").updateOne(
+      { _id: scope.shopId },
+      { $set: { weeklyDigestEnabled: body.weeklyDigestEnabled } },
+    );
     res.status(204).end();
   });
   router.use(createCatalogRouter(db, requireAuth));

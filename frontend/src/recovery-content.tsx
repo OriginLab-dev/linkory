@@ -1,0 +1,5 @@
+export const recoveryContent = {
+  '/forgot-password': { heading: 'Reset your password', intro: 'Enter the email address on your owner account. If it is not verified, we\'ll send a verification link first; verify it, then request another reset link.', button: 'Send reset link', done: 'Check your email', detail: 'If the address is eligible for recovery, you\'ll receive the next step. Verify your email first if asked, then request another reset link.' },
+  '/reset-password': { heading: 'Choose a new password', intro: 'You\'ll sign in again after resetting your password.', button: 'Reset password', done: 'Password reset', detail: 'Sign in with your new password.' },
+  '/verify-email': { heading: 'Verify your email', intro: 'Confirm this address so you can recover your Linkory owner account.', button: 'Verify email', done: 'Email verified', detail: 'You can now use this address to recover your Linkory owner account.' },
+}

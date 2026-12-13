@@ -1,15 +1,11 @@
 import { WorkspaceNotFound } from './WorkspaceNotFound'
 import { workspaceTitle } from './workspace-routes'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { authPost, AuthRequestError, useAuthAction, useSession, useWorkspaceQuery, workspaceGet, workspaceMutation } from './auth'
 import type { Workspace } from './auth'
-import OperationsPage from './Operations'
-import Pos from './Pos'
-import Sales from './Sales'
 import { ActivityPage, TeamPage } from './WorkspaceTeam'
 import { AccessDenied, WorkerOverview } from './WorkerOverview'
 import { ReconciliationPage, OwnerDashboard, ReportsPage } from './Reports'
-import { AIPage } from './AI'
 import { NotificationsPage, ProfilePage, WorkspaceAccountControls, WorkspaceSearch } from './WorkspaceTools'
 import type { StockAlerts } from './WorkspaceTools'
 import { notifyError, notifySuccess } from './toast'
@@ -17,7 +13,17 @@ import { navigate } from './router'
 import { TransfersPage } from './StockTransfers'
 import { CountsPage } from './StockCounts'
 import { saleQueueKey, useOfflineSync } from './offline-sales'
+import { ErrorBoundary } from './ErrorBoundary'
 import './Workspace.css'
+
+const OperationsPage = lazy(() => import('./Operations'))
+const Pos = lazy(() => import('./Pos'))
+const Sales = lazy(() => import('./Sales'))
+const AIPage = lazy(() => import('./AI').then((module) => ({ default: module.AIPage })))
+
+function PageLoading() {
+  return <p className="workspace-note" role="status">Loading page…</p>
+}
 
 type Location = { id: string; name: string; isMain: boolean }
 type SetupStatus = { hasProducts: boolean; hasOpeningStock: boolean; hasSales: boolean }
@@ -373,6 +379,8 @@ function WorkspaceShell({ session, data, path, onLocationAdded }: { session: Wor
       </aside>
 
       <main className="workspace-main" id="workspace-content" tabIndex={-1} key={path}>
+        <Suspense fallback={<PageLoading />}>
+          <ErrorBoundary key={path}>
         {!knownPage ? <WorkspaceNotFound /> : denied ? <>
           <h1>Restricted workspace page</h1>
           <p className="workspace-intro">This page requires permission from your shop owner.</p>
@@ -413,6 +421,8 @@ function WorkspaceShell({ session, data, path, onLocationAdded }: { session: Wor
             registerPage ? <Pos key={locationId} session={session} locationId={locationId} locationName={location?.name ?? shop.displayName} /> :
               salesPage ? <Sales path={path} session={session} locationId={locationId} /> : <OperationsPage key={locationId} path={path} session={session} locationId={locationId} />}
         </>}
+          </ErrorBoundary>
+        </Suspense>
       </main>
     </div>
   )

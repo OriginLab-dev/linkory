@@ -3,7 +3,9 @@ import nodemailer from "nodemailer";
 
 const localMailFile = new URL("../auth-mail.local", import.meta.url);
 
-export function createAccountMailer() {
+export type TextMail = { to: string; subject: string; text: string };
+
+export function createTextMailer() {
   const smtpUser = process.env.SMTP_USER?.trim();
   const smtpPass = process.env.SMTP_PASS?.trim();
   const smtpHost = process.env.SMTP_HOST?.trim();
@@ -11,15 +13,15 @@ export function createAccountMailer() {
   const from = process.env.ACCOUNT_EMAIL_FROM?.trim();
 
   if (key && from) {
-    return async (to: string, subject: string, link: string) => {
+    return async ({ to, subject, text }: TextMail) => {
       const response = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ from, to: [to], subject, text: `${subject}\n\n${link}\n\nIf you didn't request this, you can ignore this email.` }),
+        body: JSON.stringify({ from, to: [to], subject, text }),
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
-      if (!response.ok) throw new Error(`Account mail failed with status ${response.status}`);
+      if (!response.ok) throw new Error(`Mail failed with status ${response.status}`);
     };
   }
 
@@ -48,20 +50,27 @@ export function createAccountMailer() {
     );
     const sender = from || `Linkory <${smtpUser}>`;
 
-    return async (to: string, subject: string, link: string) => {
-      await transporter.sendMail({
-        from: sender,
-        to,
-        subject,
-        text: `${subject}\n\n${link}\n\nIf you didn't request this, you can ignore this email.`,
-      });
+    return async ({ to, subject, text }: TextMail) => {
+      await transporter.sendMail({ from: sender, to, subject, text });
     };
   }
 
   const hasPartialConfig = Boolean(smtpUser || smtpPass || smtpHost || process.env.SMTP_PORT?.trim() || key || from);
   if (process.env.NODE_ENV === "production" || hasPartialConfig) return undefined;
 
+  return async ({ to, subject, text }: TextMail) => {
+    await appendFile(localMailFile, JSON.stringify({ to, subject, text }) + "\n", { mode: 0o600 });
+  };
+}
+
+export function createAccountMailer() {
+  const send = createTextMailer();
+  if (!send) return undefined;
   return async (to: string, subject: string, link: string) => {
-    await appendFile(localMailFile, JSON.stringify({ to, subject, link }) + "\n", { mode: 0o600 });
+    await send({
+      to,
+      subject,
+      text: `${subject}\n\n${link}\n\nIf you didn't request this, you can ignore this email.`,
+    });
   };
 }

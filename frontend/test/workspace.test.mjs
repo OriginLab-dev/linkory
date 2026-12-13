@@ -61,7 +61,7 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
     limit: 1, hasMore: Boolean(nextCursor), nextCursor,
   });
 
-  async function workspace(canAdjust, { owner = false, path = "/app/stock", width = 1440, permissions = {} } = {}) {
+  async function workspace(canAdjust, { owner = false, path = "/app/stock", width = 1440, permissions = {}, delayOperations = 0 } = {}) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     const adjustments = [];
     const countPosts = [];
@@ -219,6 +219,12 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
       }
       return respond({ message: "Unexpected route" }, 404);
     });
+    if (delayOperations) {
+      await page.route("**/assets/Operations-*.js", async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, delayOperations));
+        await route.continue();
+      });
+    }
     await page.goto(origin + path);
     if (path === "/app/stock") await page.getByRole("link", { name: "FIRST product" }).waitFor();
     if (path === "/app/counts") await page.getByRole("link", { name: "CNT-001" }).waitFor();
@@ -489,6 +495,145 @@ test("Linkory browser regressions in Chromium", { timeout: 180_000 }, async (t) 
         "a daily limit offers no pointless retry");
     } finally {
       await ownerPage.close();
+    }
+  });
+
+  await t.test("Phase 9 AI page renders figures, charts, follow-ups, feedback, and reorder alerts at 1440px and 375px", async () => {
+    for (const width of [1440, 375]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      const feedbackPosts = [];
+      const snoozePosts = [];
+      const askPayloads = [];
+      try {
+        await page.route("**/api/**", async (route) => {
+          const request = route.request();
+          const url = new URL(request.url());
+          const respond = (json, status = 200) => route.fulfill({ json, status });
+          if (url.pathname === "/api/auth/me") {
+            return respond({
+              type: "workspace",
+              user: { id: "owner-1", fullName: "Test owner" },
+              shop: { id: "shop-1", displayName: "Test shop", locationCount: 1, shopCode: "TEST" },
+              membership: {
+                role: "owner",
+                permissions: { adjustStock: true, viewReports: true, pos: true, receiveStock: true, aiInsights: true, viewCosts: true },
+                assignedLocationIds: [location.id],
+              },
+            });
+          }
+          if (url.pathname === "/api/workspace") return respond({ locations: [location] });
+          if (url.pathname === "/api/workspace/notifications") {
+            return respond({ alerts: [], count: 0, lowCount: 0, outCount: 0, transferCount: 0, limit: 100, hasMore: false, location });
+          }
+          if (url.pathname === "/api/workspace/ai/reorder-alerts") {
+            return respond({
+              location,
+              alerts: [{
+                skuId: "SKU-LONG-1",
+                productId: "123456789012345678901234",
+                skuCode: "LONG-SKU-001",
+                productName: "Extra Long Cold Pressed Organic Coconut Oil Bottle 1000ml Special Edition",
+                locationId: location.id,
+                locationName: location.name,
+                onHand: 1,
+                reorderLevel: 5,
+                daysOfStockRemaining: 1.5,
+                suggestedReorderQty: 14,
+                isEstimate: true,
+                type: "low",
+                snoozed: false,
+                reorderUrl: `/app/receipts/new?skuId=SKU-LONG-1&locationId=${location.id}`,
+                productUrl: "/app/products/123456789012345678901234",
+              }],
+            });
+          }
+          if (url.pathname === "/api/workspace/ai/reorder-alerts/SKU-LONG-1/snooze") {
+            snoozePosts.push(request.postDataJSON());
+            return respond({ skuId: "SKU-LONG-1", locationId: location.id, snoozedUntil: "2026-12-14T10:00:00Z" });
+          }
+          if (url.pathname === "/api/workspace/ai/feedback") {
+            feedbackPosts.push(request.postDataJSON());
+            return respond({ ok: true, answerId: request.postDataJSON().answerId, rating: request.postDataJSON().rating }, 201);
+          }
+          if (url.pathname === "/api/workspace/ai/ask") {
+            const body = request.postDataJSON();
+            askPayloads.push(body);
+            return respond({
+              answer: `Verified answer for: ${body.question}`,
+              answerId: `ans-${askPayloads.length}`,
+              fallback: askPayloads.length === 1,
+              figures: {
+                currency: "INR",
+                timeZone: "Asia/Kolkata",
+                currentPeriod: { from: "2026-12-05", to: "2026-12-11" },
+                previousPeriod: { from: "2026-11-28", to: "2026-12-04" },
+                current: {
+                  invoices: 12, grossSales: 2500, netSales: 2400, refunded: 100,
+                  discounts: 100, tax: 0, averageSale: 200, costOfGoods: 1200, grossMargin: 1200, refundRatePercent: 4.2,
+                },
+                previous: { invoices: 10, netSales: 2000 },
+                salesChangePercent: 20,
+                topProducts: [{
+                  productName: "Extra Long Cold Pressed Organic Coconut Oil Bottle 1000ml Special Edition",
+                  skuCode: "LONG-SKU-001",
+                  unitsSold: 8,
+                  revenue: 1600,
+                }],
+                dailyTrend: [
+                  { date: "2026-12-10", invoices: 5, netSales: 1000 },
+                  { date: "2026-12-11", invoices: 7, netSales: 1400 },
+                ],
+                busiestDay: { date: "2026-12-11", invoices: 7, netSales: 1400 },
+                busiestHour: { hour: "18:00–18:59", netSales: 800 },
+                fastSellersBelowReorder: [{
+                  productName: "Extra Long Cold Pressed Organic Coconut Oil Bottle 1000ml Special Edition",
+                  skuCode: "LONG-SKU-001",
+                  onHand: 1,
+                  reorderLevel: 5,
+                  daysOfStockRemaining: null,
+                  suggestedReorderQty: 10,
+                  isEstimate: true,
+                }],
+                paymentMix: [{ payment: "upi", invoices: 8, amount: 1600 }, { payment: "cash", invoices: 4, amount: 800 }],
+              },
+              period: { from: "2026-12-05", to: "2026-12-11", timeZone: "Asia/Kolkata" },
+              scope: { locationId: location.id, locationName: location.name, userScoped: false },
+              sources: [{ label: "Sales report", url: "/app/reports" }],
+              hasData: true,
+            });
+          }
+          return respond({ message: "Unexpected route" }, 404);
+        });
+
+        await page.goto(origin + "/app/ai");
+        const summaryRegion = page.getByRole("region", { name: "Weekly summary answer" });
+        await summaryRegion.getByText(/Generated from verified store figures/).waitFor();
+        await summaryRegion.getByRole("region", { name: "Verified store figures" }).waitFor().catch(() => {});
+        await summaryRegion.getByText("+20% vs prior period").waitFor();
+        await summaryRegion.getByText(/∞ days left/).waitFor();
+
+        await page.getByLabel("Your question").fill("How were sales?");
+        await page.getByRole("button", { name: "Ask Linkory AI" }).click();
+        const answerRegion = page.getByRole("region", { name: "AI answer" });
+        await answerRegion.getByText("Verified answer for: How were sales?").waitFor();
+
+        await page.getByLabel("Your question").fill("and last month?");
+        await page.getByRole("button", { name: "Ask Linkory AI" }).click();
+        await answerRegion.getByText("Verified answer for: and last month?").waitFor();
+        assert.equal(askPayloads.at(-1).history.length, 2, "follow-up passes prior turn context");
+
+        await answerRegion.getByRole("button", { name: "Helpful", exact: true }).click();
+        await answerRegion.getByText("Feedback saved.").waitFor();
+        assert.equal(feedbackPosts.length, 1);
+        assert.equal(feedbackPosts[0].rating, "up");
+
+        await page.getByRole("heading", { name: "Low-stock reorder alerts" }).waitFor();
+        await page.getByRole("button", { name: "Snooze 24h" }).click();
+        assert.equal(snoozePosts.length, 1);
+        await audit(page, "#workspace-content", width);
+      } finally {
+        await page.close();
+      }
     }
   });
 

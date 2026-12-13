@@ -48,9 +48,11 @@ Workspace list APIs return `nextCursor` when another page exists. Pass that valu
 
 ## AI insights
 
-**Workspace → AI Insights** gives owners a weekly read-only summary and a place to ask questions about sales and stock. The backend runs the same scoped report queries used by the reports, stock and reconciliation screens, sends only aggregated figures to NVIDIA Nemotron, and returns a short answer with its period, location scope, and links back to the source reports. Customer names, emails, phone numbers and tax IDs are never sent.
+**Workspace → AI Insights** gives owners and permitted workers a read-only summary, verified store figures and charts, follow-up questions, multilingual answers, reorder alerts, and feedback controls. The backend computes all totals via MongoDB aggregation pipelines, runs whitelisted scoped report tools, sends only aggregated figures to the configured NVIDIA API (`NVIDIA_BASE_URL`, default `https://integrate.api.nvidia.com/v1`), validates structured JSON responses and numeric claims against trusted figures, and falls back to a deterministic application summary if the provider fails when enough store data exists. Customer names, emails, phone numbers, and tax IDs are never sent. See [PRIVACY.md](./PRIVACY.md) for full third-party processing details.
 
-Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Identical questions are cached briefly in MongoDB, so the cache is shared by every instance and survives restarts, and if `NVIDIA_API_KEY` is missing or the provider fails, the page shows a service-unavailable message instead of crashing. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL` and `NVIDIA_MODEL` in `backend/.env`.
+Owners always have access. Workers need the `aiInsights` grant from **Team**; their answers cover only their own sales at assigned locations, and cost or margin figures appear only when they also have `viewCosts`. Daily caps are enforced per user (10 questions / 30 summaries) and per shop (50 questions / 100 summaries). Identical questions are cached for 5 minutes in MongoDB, and provider/validation failures refund the reservation. Configure `NVIDIA_API_KEY`, `NVIDIA_BASE_URL`, and `NVIDIA_MODEL` in `backend/.env`.
+
+Weekly owner email digests (`backend/src/digest.ts`) use trusted application figures (no AI call, no customer PII), restrict recipients to active owners with email addresses, and use durable weekly idempotency keys (`digestDeliveries`). Owners can opt in or out via `PATCH /api/workspace/settings/digest`.
 
 ## Automated tests
 
