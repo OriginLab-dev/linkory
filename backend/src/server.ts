@@ -1,6 +1,9 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
+
+dotenv.config();
+dotenv.config({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
 import express from "express";
 import type { ErrorRequestHandler } from "express";
 import mongoose from "mongoose";
