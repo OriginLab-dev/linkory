@@ -59,6 +59,17 @@ app.use((_req, res, next) => {
   next();
 });
 
+// One line per API request. The query string, headers, cookies, bodies and tokens are never
+// logged; only the path without its query string, and path parameters here are opaque IDs.
+app.use("/api", (req, res, next) => {
+  const started = Date.now();
+  // Capture the path now: req.path reflects whichever router handled the request by finish time.
+  const path = req.originalUrl.split("?")[0];
+  res.on("finish", () => {
+    console.log(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms`);
+  });
+  next();
+});
 app.use("/api", (req, res, next) => {
   if (req.method !== "GET" && !allowedOrigins.includes(req.get("Origin") ?? "")) {
     res.set("Cache-Control", "no-store").status(403).json({
@@ -131,6 +142,46 @@ if (process.env.NODE_ENV === "production") {
   });
 }
 
-app.listen(port, () => {
+const server = app.listen(port, () => {
   console.log(`Linkory API running on port ${port}`);
 });
+
+// Keep failure logs short and free of stacks, which can carry request data. A process that reaches
+// either handler is in an unknown state, so it exits and lets the process manager restart it.
+function describeError(error: unknown) {
+  if (!(error instanceof Error)) return String(error).slice(0, 300);
+  return `${error.name}: ${error.message}`.slice(0, 300);
+}
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", describeError(reason));
+  process.exit(1);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("Uncaught exception:", describeError(error));
+  process.exit(1);
+});
+
+// Stop accepting connections, let in-flight requests finish, then close the database. A second
+// signal is ignored, and a safety timer forces the exit if shutdown stalls.
+let shuttingDown = false;
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received. Shutting down.`);
+  const forced = setTimeout(() => {
+    console.error("Graceful shutdown did not finish within 10 seconds. Exiting.");
+    process.exit(1);
+  }, 10_000);
+  // The safety timer must not keep the process alive after a clean shutdown.
+  forced.unref();
+  server.close(async () => {
+    await mongoose.disconnect().catch(() => {});
+    clearTimeout(forced);
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

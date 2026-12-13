@@ -857,6 +857,41 @@ test("inventory and checkout transactions on a MongoDB replica set", {
       "old windows are removed by TTL");
   });
 
+  await t.test("permission changes revoke only the edited worker's sessions", async () => {
+    const shop = await register("permowner");
+    const { data: shopWorkspace } = await shop.api("/workspace", 200);
+    const shopLocationId = shopWorkspace.locations[0].id;
+    const edited = await worker(shop, "EDIT", { pos: true }, [shopLocationId]);
+    const bystander = await worker(shop, "KEEP", { pos: true }, [shopLocationId]);
+    const sessions = db.collection("sessions");
+    const countFor = (membershipId) => sessions.countDocuments({ membershipId });
+
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true },
+    });
+    await edited.api("/workspace", 401);
+    await bystander.api("/workspace", 200);
+    assert.equal(await countFor(edited.id), 0, "the edited worker's sessions are revoked");
+    assert.ok(await countFor(bystander.id) > 0, "another worker keeps their session");
+
+    const relogin = actor();
+    const login = { mode: "worker", shopCode: shop.shopCode, workerId: "EDIT", password };
+    await relogin("/auth/login", 200, "POST", login);
+    await relogin("/workspace", 200);
+    assert.ok(await countFor(edited.id) > 0);
+
+    // Saving the same permissions or changing only locations must not sign the worker out.
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true },
+    });
+    await relogin("/workspace", 200);
+    await shop.api(`/workspace/team/${edited.id}`, 204, "PATCH", {
+      preset: "cashier", permissions: { pos: true, returns: true }, assignedLocationIds: [shopLocationId],
+    });
+    await relogin("/workspace", 200);
+    assert.ok(await countFor(edited.id) > 0, "an unchanged or location-only edit keeps the session");
+  });
+
   await t.test("account lockout counts failed logins per identity across IPs", async () => {
     // Only throwaway identities in this temporary database are ever locked.
     const locked = await register("lockowner");
