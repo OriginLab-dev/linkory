@@ -8,13 +8,13 @@ Linkory helps retail teams ring up sales, track stock across locations and recon
 
 ## From shelf to checkout
 
-At Paper Lane, a fictional stationery shop, a customer picks up an A5 notebook for ₹120 and a gel pen for ₹25. The cashier sees a **₹145 total** and a low-stock warning for the pen. The stock screen shows why. Four pens remain before checkout, one below the shop’s reorder level of five.
+At PD Electronic Store, the cashier can browse products by category, search by SKU or scan a barcode. The checkout screen flags a USB-C cable with just 10 left. The inventory example from Paper Lane shows how stock alerts work. Four gel pens remain, below the reorder level of five.
 
 | Checkout | Inventory |
 | --- | --- |
-| [![Checkout showing a notebook and pen for ₹145](./docs/screenshots/checkout.png)](./docs/screenshots/checkout.png) | [![Stock levels showing four gel pens and a reorder level of five](./docs/screenshots/stock.png)](./docs/screenshots/stock.png) |
+| [![PD Electronic Store checkout with five products, a low-stock USB-C cable and an empty cart](./docs/screenshots/checkout.webp)](./docs/screenshots/checkout.webp) | [![Stock levels showing four gel pens and a reorder level of five](./docs/screenshots/stock.png)](./docs/screenshots/stock.png) |
 
-The screenshots use sample data in a local build. Select either image to see it at full size. The live workspace requires an account.
+Both examples use demo products. Select either image to see it at full size. The live workspace requires an account.
 
 ### What happens if the connection drops?
 
