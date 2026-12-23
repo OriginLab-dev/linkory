@@ -1,4 +1,30 @@
-# Linkory
+# Linkory Cloud
+
+Linkory helps retail teams ring up sales, track stock across locations and reconcile the numbers at the end of the day.
+
+[Open the live app](https://linkory-wmue.onrender.com/) · [Run locally](#local-development) · [Automated tests](#automated-tests) · [Contribute](#contributing) · [ISC license](./LICENSE)
+
+**React · TypeScript · Vite · Node.js · Express · MongoDB**
+
+## From shelf to checkout
+
+At Paper Lane, a fictional stationery shop, a customer picks up an A5 notebook for ₹120 and a gel pen for ₹25. The cashier sees a **₹145 total** and a low-stock warning for the pen. The stock screen shows why. Four pens remain before checkout, one below the shop’s reorder level of five.
+
+| Checkout | Inventory |
+| --- | --- |
+| [![Checkout showing a notebook and pen for ₹145](./docs/screenshots/checkout.png)](./docs/screenshots/checkout.png) | [![Stock levels showing four gel pens and a reorder level of five](./docs/screenshots/stock.png)](./docs/screenshots/stock.png) |
+
+The screenshots use sample data in a local build. Select either image to see it at full size. The live workspace requires an account.
+
+### What happens if the connection drops?
+
+The [offline queue](./frontend/src/offline-sales.ts) keeps pending sales on the device and retries when the connection returns. If stock has changed, the cashier can review the affected cart. Each sale keeps its request ID across retries, and the [sales API](./backend/src/sales.ts) enforces a unique ID per shop to prevent duplicate invoices.
+
+## Contributing
+
+Fork this repository, create a branch in your fork and open a pull request against `main`. Include the problem, the change and the checks you ran. For interface changes, use sample data in screenshots. Keep credentials and local configuration out of commits.
+
+The project’s original source code is available under the [ISC license](./LICENSE). Keep the copyright and permission notices in your copies. Third-party materials retain their own terms.
 
 ## Local development
 
